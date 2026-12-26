@@ -647,7 +647,7 @@ jobs:
               val joiner: String
           )
 
-          class StreamingAsr(private val service: CaptureService, language: String) {
+          class StreamingAsr(private val service: CaptureService, private val language: String) {
               private val specs = mapOf(
                   "en" to StreamingModelSpec(
                       "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
