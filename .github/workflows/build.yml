@@ -411,7 +411,7 @@ jobs:
                           try { localRecognizer?.close() } catch (_: Exception) {}
                           try { localModel?.close() } catch (_: Exception) {}
                           try { tr?.close() } catch (_: Exception) {}
-                          if (translator === tr) translator = null
+                          translator = null
                           ready = false
                           captureThread = null
                           startGuard.set(false)
