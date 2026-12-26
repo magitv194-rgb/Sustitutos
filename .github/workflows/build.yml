@@ -727,7 +727,7 @@ jobs:
           mkdir -p "app/src/main/java/com/subtitulos/live"
           cat > "app/src/main/java/com/subtitulos/live/JapaneseOfflineAsr.kt" <<'__EOF__'
           package com.subtitulos.live
-
+          
           import com.k2fsa.sherpa.onnx.FeatureConfig
           import com.k2fsa.sherpa.onnx.OfflineModelConfig
           import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -742,34 +742,38 @@ jobs:
           import java.net.URL
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
-
+          
           class JapaneseOfflineAsr(private val service: CaptureService) {
               private val folder = File(service.filesDir, "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01")
               private val chunkBytes = 64000
               private val pending = ByteArrayOutputStream()
               private val recognizer: OfflineRecognizer
-
+          
               init {
                   installModel()
-                  val model = OfflineModelConfig(
-                      transducer = OfflineTransducerModelConfig(
-                          encoder = File(folder, "encoder-epoch-99-avg-1.int8.onnx").absolutePath,
-                          decoder = File(folder, "decoder-epoch-99-avg-1.onnx").absolutePath,
-                          joiner = File(folder, "joiner-epoch-99-avg-1.int8.onnx").absolutePath
-                      ),
-                      tokens = File(folder, "tokens.txt").absolutePath,
-                      numThreads = 2,
-                      provider = "cpu",
-                      modelType = "transducer"
-                  )
-                  recognizer = OfflineRecognizer(
-                      config = OfflineRecognizerConfig(
-                          featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                          modelConfig = model
-                      )
-                  )
+                  val transducer = OfflineTransducerModelConfig.builder()
+                      .setEncoder(File(folder, "encoder-epoch-99-avg-1.int8.onnx").absolutePath)
+                      .setDecoder(File(folder, "decoder-epoch-99-avg-1.onnx").absolutePath)
+                      .setJoiner(File(folder, "joiner-epoch-99-avg-1.int8.onnx").absolutePath)
+                      .build()
+                  val model = OfflineModelConfig.builder()
+                      .setTransducer(transducer)
+                      .setTokens(File(folder, "tokens.txt").absolutePath)
+                      .setNumThreads(2)
+                      .setProvider("cpu")
+                      .setModelType("transducer")
+                      .build()
+                  val featureConfig = FeatureConfig.builder()
+                      .setSampleRate(16000)
+                      .setFeatureDim(80)
+                      .build()
+                  val config = OfflineRecognizerConfig.builder()
+                      .setFeatureConfig(featureConfig)
+                      .setOfflineModelConfig(model)
+                      .build()
+                  recognizer = OfflineRecognizer(config)
               }
-
+          
               private fun installModel() {
                   val required = listOf(
                       "encoder-epoch-99-avg-1.int8.onnx",
@@ -828,7 +832,7 @@ jobs:
                       archive.delete()
                   }
               }
-
+          
               @Synchronized
               fun accept(bytes: ByteArray, length: Int): Pair<String, Boolean> {
                   if (length <= 0) return Pair("", false)
@@ -851,7 +855,7 @@ jobs:
                       stream.release()
                   }
               }
-
+          
               fun close() {
                   recognizer.release()
               }
@@ -859,7 +863,7 @@ jobs:
           __EOF__
           cat > "app/src/main/java/com/subtitulos/live/StreamingAsr.kt" <<'__EOF__'
           package com.subtitulos.live
-
+          
           import com.k2fsa.sherpa.onnx.FeatureConfig
           import com.k2fsa.sherpa.onnx.OnlineModelConfig
           import com.k2fsa.sherpa.onnx.OnlineRecognizer
@@ -874,7 +878,7 @@ jobs:
           import java.net.URL
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
-
+          
           private data class StreamingModelSpec(
               val folder: String,
               val archive: String,
@@ -882,7 +886,7 @@ jobs:
               val decoder: String,
               val joiner: String
           )
-
+          
           class StreamingAsr(private val service: CaptureService, private val language: String) {
               private val specs = mapOf(
                   "en" to StreamingModelSpec(
@@ -906,32 +910,36 @@ jobs:
                       "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"
                   )
               )
-
+          
               private val spec = specs[language] ?: error("No hay modelo streaming para " + language)
               private val folder = File(service.filesDir, spec.folder)
               private val recognizer: OnlineRecognizer
               private val stream: OnlineStream
-
+          
               init {
                   installModel()
-                  val model = OnlineModelConfig(
-                      transducer = OnlineTransducerModelConfig(
-                          encoder = File(folder, spec.encoder).absolutePath,
-                          decoder = File(folder, spec.decoder).absolutePath,
-                          joiner = File(folder, spec.joiner).absolutePath
-                      ),
-                      tokens = File(folder, "tokens.txt").absolutePath,
-                      numThreads = 2,
-                      provider = "cpu",
-                      modelType = "zipformer2"
-                  )
-                  recognizer = OnlineRecognizer(
-                      config = OnlineRecognizerConfig(
-                          featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                          modelConfig = model,
-                          enableEndpoint = true
-                      )
-                  )
+                  val transducer = OnlineTransducerModelConfig.builder()
+                      .setEncoder(File(folder, spec.encoder).absolutePath)
+                      .setDecoder(File(folder, spec.decoder).absolutePath)
+                      .setJoiner(File(folder, spec.joiner).absolutePath)
+                      .build()
+                  val model = OnlineModelConfig.builder()
+                      .setTransducer(transducer)
+                      .setTokens(File(folder, "tokens.txt").absolutePath)
+                      .setNumThreads(2)
+                      .setProvider("cpu")
+                      .setModelType("zipformer2")
+                      .build()
+                  val featureConfig = FeatureConfig.builder()
+                      .setSampleRate(16000)
+                      .setFeatureDim(80)
+                      .build()
+                  val config = OnlineRecognizerConfig.builder()
+                      .setFeatureConfig(featureConfig)
+                      .setOnlineModelConfig(model)
+                      .setEnableEndpoint(true)
+                      .build()
+                  recognizer = OnlineRecognizer(config)
                   try {
                       stream = recognizer.createStream()
                   } catch (e: Exception) {
@@ -939,11 +947,11 @@ jobs:
                       throw e
                   }
               }
-
+          
               private fun installModel() {
                   val required = listOf(spec.encoder, spec.decoder, spec.joiner, "tokens.txt")
                   if (required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) return
-
+          
                   service.updateStatus("Descargando modelo de voz " + spec.folder + "…")
                   folder.deleteRecursively()
                   folder.mkdirs()
@@ -1003,7 +1011,7 @@ jobs:
                       } finally {
                           connection.disconnect()
                       }
-
+          
                       try {
                           TarArchiveInputStream(
                               BufferedInputStream(BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())))
@@ -1036,7 +1044,7 @@ jobs:
                       }
                   }
               }
-
+          
               fun accept(bytes: ByteArray, length: Int): Pair<String, Boolean> {
                   val count = length / 2
                   if (count <= 0) return Pair("", false)
@@ -1050,7 +1058,7 @@ jobs:
                   if (endpoint) recognizer.reset(stream)
                   return Pair(text, endpoint)
               }
-
+          
               fun close() {
                   stream.release()
                   recognizer.release()
