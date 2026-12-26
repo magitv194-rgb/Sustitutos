@@ -33,167 +33,126 @@ val LANGS = linkedMapOf(
     "Ruso" to Triple("ru", "vosk-model-small-ru-0.22", TranslateLanguage.RUSSIAN),
     "Japonés" to Triple("ja", "vosk-model-small-ja-0.22", TranslateLanguage.JAPANESE),
     "Coreano" to Triple("ko", "vosk-model-small-ko-0.22", TranslateLanguage.KOREAN),
-    "Chino" to Triple("zh", "vosk-model-small-cn-0.22", TranslateLanguage.CHINESE)
+    "Chino" to Triple("zh", "vosk-model-small-cn-0.22", TranslateLanguage.CHINESE),
 )
 
 class CaptureService : Service() {
-    @Volatile private var running = false
-    private var recorder: AudioRecord? = null
-    private var projection: MediaProjection? = null
-    private var overlay: TextView? = null
-    private var lastText = ""
-    private var translatorReady = false
+    private var run = false
+    private var rec: AudioRecord? = null
+    private var mp: MediaProjection? = null
+    private var tv: TextView? = null
+    private var last = ""
+    private var ready = false
     private val ui = Handler(Looper.getMainLooper())
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(i: Intent?): IBinder? = null
 
     @Suppress("DEPRECATION")
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) return START_NOT_STICKY
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel("sub", "Subtítulos", NotificationManager.IMPORTANCE_LOW)
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (i == null) return START_NOT_STICKY
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("sub", "Subtítulos", NotificationManager.IMPORTANCE_LOW))
+        startForeground(
+            1,
+            Notification.Builder(this, "sub").setContentTitle("Subtítulos en vivo activos")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         )
-        startForeground(1, Notification.Builder(this, "sub")
-            .setContentTitle("Subtítulos Live activos")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        val (lc, modelName, src) = LANGS[i.getStringExtra("lang") ?: ""] ?: LANGS.values.first()
+        val proj = getSystemService(MediaProjectionManager::class.java)
+            .getMediaProjection(i.getIntExtra("rc", 0), i.getParcelableExtra<Intent>("data")!!)
+        proj.registerCallback(object : MediaProjection.Callback() {}, null)
+        mp = proj
+        overlay()
 
-        val selection = LANGS[intent.getStringExtra("lang") ?: ""] ?: LANGS.values.first()
-        val sourceLanguage = selection.third
-        val resultCode = intent.getIntExtra("rc", 0)
-        val permissionData = intent.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
-        val mediaProjection = getSystemService(MediaProjectionManager::class.java)
-            .getMediaProjection(resultCode, permissionData)
-        projection = mediaProjection
-        mediaProjection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopSelf() }
-        }, ui)
-        showOverlay()
-
-        val translator = Translation.getClient(
-            TranslatorOptions.Builder().setSourceLanguage(sourceLanguage)
-                .setTargetLanguage(TranslateLanguage.SPANISH).build()
+        val tr = Translation.getClient(
+            TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(TranslateLanguage.SPANISH).build()
         )
-        showStatus("Preparando traducción…")
-        translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener { translatorReady = true; showStatus("Modelo listo. Escuchando audio…") }
-            .addOnFailureListener { showStatus("No se pudo descargar el traductor: ${it.localizedMessage}") }
+        say("Preparando traductor…")
+        tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener { ready = true }
+            .addOnFailureListener { say("Error traductor: ${it.message}") }
 
-        running = true
-        thread(name = "audio-transcription") {
-            var model: Model? = null
-            var recognizer: Recognizer? = null
+        run = true
+        thread {
             try {
-                model = Model(loadModel(selection.first, selection.second).absolutePath)
-                recognizer = Recognizer(model, 16000f)
-                val config = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                val recog = Recognizer(loadModel(lc, modelName), 16000f)
+                val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .build()
-                val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
-                val minBuffer = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val size = maxOf(minBuffer, 8192)
-                val audioRecord = AudioRecord.Builder().setAudioPlaybackCaptureConfig(config)
-                    .setAudioFormat(format).setBufferSizeInBytes(size).build()
-                recorder = audioRecord
-                audioRecord.startRecording()
-                showStatus("Escuchando audio interno…")
-                val buffer = ByteArray(4096)
-                while (running) {
-                    val count = audioRecord.read(buffer, 0, buffer.size)
-                    if (count <= 0) continue
-                    val complete = recognizer.acceptWaveForm(buffer, count)
-                    val json = JSONObject(if (complete) recognizer.result else recognizer.partialResult)
-                    val spoken = json.optString(if (complete) "text" else "partial").trim()
-                    if (spoken.isNotBlank() && spoken != lastText) {
-                        lastText = spoken
-                        if (translatorReady) {
-                            ui.post {
-                                translator.translate(spoken)
-                                    .addOnSuccessListener { showStatus(it) }
-                                    .addOnFailureListener { showStatus("Error de traducción: ${it.localizedMessage}") }
-                            }
-                        } else showStatus(spoken)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
+                val r = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
+                    .setAudioFormat(
+                        AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                    ).setBufferSizeInBytes(32000).build()
+                rec = r
+                r.startRecording()
+                say("Escuchando…")
+                val buf = ByteArray(4096)
+                while (run) {
+                    val n = r.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+                    val fin = recog.acceptWaveForm(buf, n)
+                    val t = JSONObject(if (fin) recog.result else recog.partialResult)
+                        .optString(if (fin) "text" else "partial")
+                    if (t.isNotBlank() && t != last) {
+                        last = t
+                        ui.post { if (ready) tr.translate(t).addOnSuccessListener { tv?.text = it } }
                     }
                 }
             } catch (e: Exception) {
-                showStatus("Error de audio: ${e.localizedMessage}")
-            } finally {
-                try { recorder?.stop() } catch (_: Exception) {}
-                recorder?.release()
-                recorder = null
-                recognizer?.close()
-                model?.close()
+                say("Error: ${e.message}")
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun loadModel(language: String, modelName: String): File {
-        val destination = File(filesDir, "vosk-$language")
-        if (File(destination, "am").exists()) return destination
-        showStatus("Descargando reconocimiento de voz…")
-        val zipFile = File(cacheDir, "$modelName.zip")
-        URL("https://alphacephei.com/vosk/models/$modelName.zip").openStream().use { input ->
-            zipFile.outputStream().use { output -> input.copyTo(output) }
-        }
-        val temporary = File(filesDir, "extract-$language")
-        temporary.deleteRecursively()
-        temporary.mkdirs()
-        ZipInputStream(zipFile.inputStream()).use { zip ->
-            var entry = zip.nextEntry
-            while (entry != null) {
-                val relative = entry.name.substringAfter('/', "")
-                if (relative.isNotEmpty()) {
-                    val output = File(temporary, relative)
-                    if (!output.canonicalPath.startsWith(temporary.canonicalPath + File.separator)) {
-                        throw SecurityException("Archivo de modelo inválido")
+    private fun loadModel(lc: String, name: String): Model {
+        val dir = File(filesDir, "model-$lc")
+        if (!dir.exists()) {
+            say("Descargando modelo de voz (una sola vez)…")
+            val zip = File(cacheDir, "m.zip")
+            URL("https://alphacephei.com/vosk/models/$name.zip").openStream().use { i -> zip.outputStream().use { i.copyTo(it) } }
+            ZipInputStream(zip.inputStream()).use { z ->
+                var e = z.nextEntry
+                while (e != null) {
+                    val rel = e.name.substringAfter('/')
+                    if (rel.isNotEmpty()) {
+                        val f = File(dir, rel)
+                        if (!f.canonicalPath.startsWith(dir.canonicalPath)) throw SecurityException("zip inválido")
+                        if (e.isDirectory) f.mkdirs() else { f.parentFile!!.mkdirs(); f.outputStream().use { z.copyTo(it) } }
                     }
-                    if (entry.isDirectory) output.mkdirs()
-                    else { output.parentFile?.mkdirs(); output.outputStream().use { zip.copyTo(it) } }
+                    e = z.nextEntry
                 }
-                entry = zip.nextEntry
             }
+            zip.delete()
         }
-        zipFile.delete()
-        if (!File(temporary, "am").exists()) throw IllegalStateException("El modelo descargado no es válido")
-        destination.deleteRecursively()
-        if (!temporary.renameTo(destination)) throw IllegalStateException("No se pudo instalar el modelo")
-        return destination
+        return Model(dir.path)
     }
 
-    private fun showOverlay() {
-        val text = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            gravity = Gravity.CENTER
-            setBackgroundColor(0xCC101010.toInt())
-            setPadding(24, 16, 24, 16)
-            text = "Subtítulos Live: iniciando…"
+    private fun overlay() {
+        val t = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
+            setBackgroundColor(0xAA000000.toInt()); setPadding(24, 16, 24, 16)
         }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.BOTTOM; y = 220 }
-        getSystemService(WindowManager::class.java).addView(text, params)
-        overlay = text
+        )
+        lp.gravity = Gravity.BOTTOM; lp.y = 250
+        getSystemService(WindowManager::class.java).addView(t, lp)
+        tv = t
     }
 
-    private fun showStatus(message: String) {
-        ui.post { overlay?.text = message }
-    }
+    private fun say(s: String) { ui.post { tv?.text = s } }
 
     override fun onDestroy() {
-        running = false
-        try { recorder?.stop() } catch (_: Exception) {}
-        recorder?.release()
-        projection?.stop()
-        overlay?.let { getSystemService(WindowManager::class.java).removeView(it) }
-        overlay = null
+        run = false
+        rec?.release(); mp?.stop()
+        tv?.let { getSystemService(WindowManager::class.java).removeView(it) }
         super.onDestroy()
     }
 }

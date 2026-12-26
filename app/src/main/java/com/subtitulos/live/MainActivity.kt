@@ -19,8 +19,8 @@ class MainActivity : Activity() {
         sp = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, LANGS.keys.toList())
         }
-        val info = TextView(this).apply { text = "Idioma del audio que querés traducir:"; gravity = Gravity.CENTER }
-        val go = Button(this).apply { text = "Iniciar subtítulos"; setOnClickListener { startCapture() } }
+        val info = TextView(this).apply { text = "Idioma que habla la otra persona:"; gravity = Gravity.CENTER }
+        val go = Button(this).apply { text = "Iniciar subtítulos"; setOnClickListener { start() } }
         val stop = Button(this).apply {
             text = "Detener"
             setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
@@ -31,7 +31,7 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun startCapture() {
+    private fun start() {
         if (!Settings.canDrawOverlays(this)) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
@@ -45,7 +45,7 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(rq: Int, p: Array<out String>, r: IntArray) {
         super.onRequestPermissionsResult(rq, p, r)
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startCapture()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
     }
 
     override fun onActivityResult(rq: Int, rc: Int, d: Intent?) {
