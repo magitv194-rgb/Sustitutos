@@ -547,5 +547,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
       - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with: { name: SubtitulosLive-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+      - name: Publicar APK descargable
+        id: upload_apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: SubtitulosLive-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Mostrar descarga directa
+        if: success()
+        env:
+          APK_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+        run: |
+          echo '## APK lista para descargar' >> "$GITHUB_STEP_SUMMARY"
+          echo '[⬇️ DESCARGAR SUBTÍTULOS LIVE (APK)]('$APK_URL')' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Si estás desde el celular, toca el enlace anterior para descargar el archivo.' >> "$GITHUB_STEP_SUMMARY"
