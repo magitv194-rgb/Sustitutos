@@ -401,13 +401,15 @@ jobs:
                                       partialJob = null
                                   }
                                   if (sameLanguage) {
-                                      ui.post { if (run && version == translationVersion.get()) say(t, fin) }
-                                  } else if (!fin) {
+                                      ui.post { if (run && version == translationVersion.get()) say(t, fin, false) }
+                                  } else {
+                                      ui.post { if (run && version == translationVersion.get()) say(t, fin, false) }
+                                      if (!fin) {
                                       // Nunca mostrar el reconocimiento original como si fuera la traducción.
                                       // Traducir también los parciales, con una pequeña espera para evitar
                                       // enviar una petición por cada fragmento de audio.
                                       schedulePartialTranslation(t, lc, targetCode, online, offline, tr)
-                                  } else if (online) {
+                                      } else if (online) {
                                       thread {
                                           try {
                                               val translated = translateOnline(t, lc, targetCode)
@@ -418,7 +420,7 @@ jobs:
                                                       if (run && version == translationVersion.get()) {
                                                           tr.translate(t)
                                                               .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true, true) }
-                                                              .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}", true) }
+                                                              .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}", true, true) }
                                                       }
                                                   }
                                               } else if (run && version == translationVersion.get()) {
@@ -431,7 +433,7 @@ jobs:
                                           if (run && version == translationVersion.get()) {
                                               tr.translate(t)
                                                   .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true, true) }
-                                                  .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}", true) }
+                                                  .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}", true, true) }
                                           }
                                       }
                                   }
