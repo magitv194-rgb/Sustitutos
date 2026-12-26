@@ -182,6 +182,10 @@ jobs:
           import android.content.pm.ServiceInfo
           import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.text.SpannableStringBuilder
+          import android.text.Spanned
+          import android.text.style.ForegroundColorSpan
+          import android.view.MotionEvent
           import android.media.*
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
@@ -221,8 +225,12 @@ jobs:
               @Volatile private var rec: AudioRecord? = null
               private var mp: MediaProjection? = null
               private var tv: TextView? = null
+              private var statusView: TextView? = null
+              private var overlayRoot: LinearLayout? = null
+              private var overlayParams: WindowManager.LayoutParams? = null
+              private val subtitleLines = ArrayList<String>()
+              private var subtitleLineIsLive = false
               @Volatile private var currentStatus = "Iniciando…"
-              @Volatile private var currentSubtitle = ""
               @Volatile private var last = ""
               @Volatile private var ready = false
               private var partialJob: Runnable? = null
@@ -240,7 +248,8 @@ jobs:
                       partialJob?.let { ui.removeCallbacks(it) }
                       partialJob = null
                       try { rec?.stop() } catch (_: Exception) {}
-                      stopSelf(id)
+                      try { mp?.stop() } catch (_: Exception) {}
+                      stopSelf()
                       return START_NOT_STICKY
                   }
                   if (!startGuard.compareAndSet(false, true)) {
@@ -390,7 +399,7 @@ jobs:
                                       partialJob = null
                                   }
                                   if (sameLanguage) {
-                                      ui.post { if (run && version == translationVersion.get()) say(t) }
+                                      ui.post { if (run && version == translationVersion.get()) say(t, fin) }
                                   } else if (!fin) {
                                       // Nunca mostrar el reconocimiento original como si fuera la traducción.
                                       // Traducir también los parciales, con una pequeña espera para evitar
@@ -400,14 +409,14 @@ jobs:
                                       thread {
                                           try {
                                               val translated = translateOnline(t, lc, targetCode)
-                                              ui.post { if (run && version == translationVersion.get()) say(translated) }
+                                              ui.post { if (run && version == translationVersion.get()) say(translated, true) }
                                           } catch (e: Exception) {
                                               if (offline && ready && tr != null) {
                                                   ui.post {
                                                       if (run && version == translationVersion.get()) {
                                                           tr.translate(t)
-                                                              .addOnSuccessListener { if (run && version == translationVersion.get()) say(it) }
-                                                              .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}") }
+                                                              .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true) }
+                                                              .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}", true) }
                                                       }
                                                   }
                                               } else if (run && version == translationVersion.get()) {
@@ -419,8 +428,8 @@ jobs:
                                       ui.post {
                                           if (run && version == translationVersion.get()) {
                                               tr.translate(t)
-                                                  .addOnSuccessListener { if (run && version == translationVersion.get()) say(it) }
-                                                  .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}") }
+                                                  .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true) }
+                                                  .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}", true) }
                                           }
                                       }
                                   }
@@ -557,35 +566,123 @@ jobs:
               }
 
               private fun overlay() {
-                  val subtitle = TextView(this).apply {
-                      setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
-                      setBackgroundColor(0xAA000000.toInt()); setPadding(24, 14, 24, 14)
-                      text = currentStatus
+                  val status = TextView(this).apply {
+                      setTextColor(0xCCFFFFFF.toInt())
+                      textSize = 12f
+                      gravity = Gravity.CENTER
+                  }
+                  val subtitles = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 20f
+                      gravity = Gravity.CENTER
+                      maxLines = 4
+                      setPadding(18, 8, 18, 8)
+                  }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(18, 12, 18, 12)
+                      setBackgroundColor(0xB3000000.toInt())
+                      addView(status, LinearLayout.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT
+                      ))
+                      addView(subtitles, LinearLayout.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT
+                      ))
                   }
                   val lp = WindowManager.LayoutParams(
-                      WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   )
-                  lp.gravity = Gravity.BOTTOM; lp.y = 250
-                  getSystemService(WindowManager::class.java).addView(subtitle, lp)
-                  tv = subtitle
+                  lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  lp.y = 180
+                  root.setOnTouchListener(object : android.view.View.OnTouchListener {
+                      private var startX = 0
+                      private var startY = 0
+                      private var touchX = 0f
+                      private var touchY = 0f
+                      override fun onTouch(view: android.view.View, event: MotionEvent): Boolean {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  startX = lp.x
+                                  startY = lp.y
+                                  touchX = event.rawX
+                                  touchY = event.rawY
+                                  return true
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  lp.x = startX + (event.rawX - touchX).toInt()
+                                  lp.y = startY + (event.rawY - touchY).toInt()
+                                  val metrics = resources.displayMetrics
+                                  lp.x = lp.x.coerceIn(-metrics.widthPixels / 2, metrics.widthPixels / 2)
+                                  lp.y = lp.y.coerceIn(0, metrics.heightPixels - 80)
+                                  try { getSystemService(WindowManager::class.java).updateViewLayout(root, lp) }
+                                  catch (_: Exception) {}
+                                  return true
+                              }
+                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> return true
+                          }
+                          return false
+                      }
+                  })
+                  getSystemService(WindowManager::class.java).addView(root, lp)
+                  tv = subtitles
+                  statusView = status
+                  overlayRoot = root
+                  overlayParams = lp
                   renderOverlay()
               }
 
               private fun renderOverlay() {
-                  val status = currentStatus
-                  val subtitle = currentSubtitle
-                  tv?.text = if (subtitle.isBlank()) status else "$status\n$subtitle"
+                  statusView?.text = currentStatus
+                  val visible = subtitleLines.takeLast(4)
+                  val builder = SpannableStringBuilder()
+                  val alphaByAge = intArrayOf(255, 220, 180, 145)
+                  visible.forEachIndexed { index, line ->
+                      if (index > 0) builder.append("\n")
+                      val start = builder.length
+                      builder.append(line)
+                      val age = visible.lastIndex - index
+                      val color = (alphaByAge[age.coerceIn(0, 3)] shl 24) or 0x00FFFFFF
+                      builder.setSpan(
+                          ForegroundColorSpan(color),
+                          start,
+                          builder.length,
+                          Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                      )
+                  }
+                  tv?.text = builder
               }
               fun updateStatus(s: String) {
                   currentStatus = s
                   ui.post { renderOverlay() }
               }
-              private fun say(s: String) {
-                  currentSubtitle = s
-                  ui.post { renderOverlay() }
+              private fun say(s: String, completed: Boolean = false) {
+                  if (s.isBlank()) return
+                  ui.post {
+                      if (completed) {
+                          if (subtitleLineIsLive && subtitleLines.isNotEmpty()) {
+                              subtitleLines[subtitleLines.lastIndex] = s
+                          } else {
+                              subtitleLines.add(s)
+                          }
+                          subtitleLineIsLive = false
+                      } else {
+                          if (subtitleLineIsLive && subtitleLines.isNotEmpty()) {
+                              subtitleLines[subtitleLines.lastIndex] = s
+                          } else {
+                              subtitleLines.add(s)
+                              subtitleLineIsLive = true
+                          }
+                      }
+                      while (subtitleLines.size > 4) subtitleLines.removeAt(0)
+                      renderOverlay()
+                  }
               }
 
               override fun onDestroy() {
@@ -609,12 +706,16 @@ jobs:
                       }
                   }
                   try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                  val parent = tv?.parent as? android.view.View
-                  if (parent != null) {
-                      try { getSystemService(WindowManager::class.java).removeViewImmediate(parent) } catch (_: Exception) {}
+                  val root = overlayRoot
+                  if (root != null) {
+                      try { getSystemService(WindowManager::class.java).removeViewImmediate(root) } catch (_: Exception) {}
                   }
                   tv = null
-                  currentSubtitle = ""
+                  statusView = null
+                  overlayRoot = null
+                  overlayParams = null
+                  subtitleLines.clear()
+                  subtitleLineIsLive = false
                   ready = false
                   super.onDestroy()
               }
