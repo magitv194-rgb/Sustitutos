@@ -927,7 +927,7 @@ jobs:
           
           class JapaneseOfflineAsr(private val service: CaptureService) {
               private val folder = File(service.filesDir, "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01")
-              private val chunkBytes = 64000
+              private val chunkBytes = 32000
               private val pending = ByteArrayOutputStream()
               private val recognizer: OfflineRecognizer
           
