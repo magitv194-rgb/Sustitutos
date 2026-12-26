@@ -201,6 +201,7 @@ jobs:
           import java.net.HttpURLConnection
           import java.util.zip.ZipInputStream
           import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
           import kotlin.concurrent.thread
 
           val LANGS = linkedMapOf(
@@ -217,9 +218,9 @@ jobs:
           )
 
           class CaptureService : Service() {
-              private val startGuard = AtomicBoolean(false)
+              private companion object { val startGuard = AtomicBoolean(false) }
               @Volatile private var run = false
-              @Volatile private var translationVersion = 0
+              private val translationVersion = AtomicInteger(0)
               @Volatile private var captureThread: Thread? = null
               @Volatile private var rec: AudioRecord? = null
               private var mp: MediaProjection? = null
@@ -238,8 +239,8 @@ jobs:
                   if (i == null) { stopSelf(); return START_NOT_STICKY }
                   if (!startGuard.compareAndSet(false, true)) {
                       ui.post {
-                          android.widget.Toast.makeText(this, "Esperá, cerrando la sesión anterior", android.widget.Toast.LENGTH_SHORT).show()
-                          updateStatus("Esperá, cerrando la sesión anterior")
+                          android.widget.Toast.makeText(this, "Ya hay una sesión activa o cerrándose", android.widget.Toast.LENGTH_SHORT).show()
+                          updateStatus("Ya hay una sesión activa o cerrándose")
                       }
                       return START_NOT_STICKY
                   }
@@ -270,13 +271,14 @@ jobs:
                   val targetCode = LANGS[targetName]?.first ?: "es"
                   val online = i.getBooleanExtra("online", false)
                   val offline = i.getBooleanExtra("offline", true)
-                  proj.registerCallback(object : MediaProjection.Callback() {
+                  mp = proj
+                  try {
+                      proj.registerCallback(object : MediaProjection.Callback() {
                       override fun onStop() {
                           run = false
                           stopSelf()
                       }
                   }, ui)
-                  mp = proj
                   overlay()
 
                   val tr = if (offline) Translation.getClient(
@@ -312,13 +314,16 @@ jobs:
                               null
                           } else null
                           localStreaming = streaming
+                          check(run) { "Inicio cancelado" }
                           if (conservativeMemoryMode) updateStatus("Modo de memoria reducida: usando reconocimiento ligero")
                           val recog = if (streaming == null) {
                               val model = loadModel(lc, modelName)
                               localModel = model
+                              check(run) { "Inicio cancelado" }
                               Recognizer(model, 16000f)
                           } else null
                           localRecognizer = recog
+                          check(run) { "Inicio cancelado" }
                           val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
                               .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                               .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -329,6 +334,7 @@ jobs:
                               16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                           )
                           check(minBuffer > 0) { "Android no admite captura de audio a 16 kHz" }
+                          check(run) { "Inicio cancelado" }
                           val r = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
                               .setAudioFormat(format)
                               .setBufferSizeInBytes(maxOf(minBuffer * 2, 32000)).build()
@@ -338,6 +344,7 @@ jobs:
                           }
                           localRec = r
                           rec = r
+                          check(run) { "Inicio cancelado" }
                           r.startRecording()
                           check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                               "Android no inició la captura de audio"
@@ -360,7 +367,7 @@ jobs:
                               val fin = result.second
                               if (t.isNotBlank() && (t != last || fin)) {
                                   last = t
-                                  val version = ++translationVersion
+                                  val version = translationVersion.incrementAndGet()
                                   if (fin) {
                                       partialJob?.let { ui.removeCallbacks(it) }
                                       partialJob = null
@@ -374,34 +381,36 @@ jobs:
                                       thread {
                                           try {
                                               val translated = translateOnline(t, lc, targetCode)
-                                              ui.post { if (run && version == translationVersion) say(translated) }
+                                              ui.post { if (run && version == translationVersion.get()) say(translated) }
                                           } catch (e: Exception) {
                                               if (offline && ready && tr != null) {
                                                   ui.post {
-                                                      if (run && version == translationVersion) {
+                                                      if (run && version == translationVersion.get()) {
                                                           tr.translate(t)
-                                                              .addOnSuccessListener { if (run && version == translationVersion) say(it) }
-                                                              .addOnFailureListener { if (run && version == translationVersion) say("Falló la traducción: ${it.message}") }
+                                                              .addOnSuccessListener { if (run && version == translationVersion.get()) say(it) }
+                                                              .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}") }
                                                       }
                                                   }
-                                              } else if (run && version == translationVersion) {
+                                              } else if (run && version == translationVersion.get()) {
                                                   say("Error de traducción por Internet: ${e.message}")
                                               }
                                           }
                                       }
                                   } else if (offline && ready && tr != null) {
                                       ui.post {
-                                          if (run && version == translationVersion) {
+                                          if (run && version == translationVersion.get()) {
                                               tr.translate(t)
-                                                  .addOnSuccessListener { if (run && version == translationVersion) say(it) }
-                                                  .addOnFailureListener { if (run && version == translationVersion) say("Error sin Internet: ${it.message}") }
+                                                  .addOnSuccessListener { if (run && version == translationVersion.get()) say(it) }
+                                                  .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}") }
                                           }
                                       }
                                   }
                               }
                           }
                       } catch (e: Exception) {
-                          updateStatus("Error: ${e.message}")
+                          run = false
+                          updateStatus("Error de captura: ${e.message}")
+                          ui.post { stopSelf() }
                       } finally {
                           run = false
                           rec = null
@@ -414,23 +423,21 @@ jobs:
                           translator = null
                           ready = false
                           captureThread = null
-                          startGuard.set(false)
                       }
                   }
                   captureThread = worker
-                  try {
-                      worker.start()
-                  } catch (e: Exception) {
-                      captureThread = null
-                      try { tr?.close() } catch (_: Exception) {}
-                      translator = null
-                      try { proj.stop() } catch (_: Exception) {}
-                      mp = null
-                      startGuard.set(false)
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
+                  worker.start()
+              } catch (e: Exception) {
+                  run = false
+                  try { translator?.close() } catch (_: Exception) {}
+                  translator = null
+                  ready = false
+                  try { proj.stop() } catch (_: Exception) {}
+                  mp = null
+                  stopSelf()
                   return START_NOT_STICKY
+              }
+              return START_NOT_STICKY
               }
 
               private fun loadModel(lc: String, name: String): Model {
@@ -481,8 +488,8 @@ jobs:
                   connection.doOutput = true
                   connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                   val body = JSONObject().put("q", text).put("source", source).put("target", target).toString()
-                  connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                   try {
+                      connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                       val code = connection.responseCode
                       val stream = if (code in 200..299) connection.inputStream else connection.errorStream
                       val response = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -500,21 +507,21 @@ jobs:
                   online: Boolean, offline: Boolean, translator: Translator?
               ) {
                   partialJob?.let { ui.removeCallbacks(it) }
-                  val version = translationVersion
+                  val version = translationVersion.get()
                   val job = Runnable {
-                      if (!run || text != last || version != translationVersion) return@Runnable
+                      if (!run || text != last || version != translationVersion.get()) return@Runnable
                       if (online) {
                           thread {
                               try {
                                   val translated = translateOnline(text, source, target)
-                                  ui.post { if (run && text == last && version == translationVersion) say(translated) }
+                                  ui.post { if (run && text == last && version == translationVersion.get()) say(translated) }
                               } catch (_: Exception) {
                                   if (offline && ready && translator != null) {
                                       ui.post {
-                                          if (run && text == last && version == translationVersion) {
+                                          if (run && text == last && version == translationVersion.get()) {
                                               translator.translate(text)
-                                                  .addOnSuccessListener { if (run && text == last && version == translationVersion) say(it) }
-                                                  .addOnFailureListener { if (run && text == last && version == translationVersion) say("Error en traducción sin Internet: ${it.message}") }
+                                                  .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it) }
+                                                  .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}") }
                                           }
                                       }
                                   }
@@ -522,8 +529,8 @@ jobs:
                           }
                       } else if (offline && ready && translator != null) {
                           translator.translate(text)
-                              .addOnSuccessListener { if (run && text == last && version == translationVersion) say(it) }
-                              .addOnFailureListener { if (run && text == last && version == translationVersion) say("Error en traducción sin Internet: ${it.message}") }
+                              .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it) }
+                              .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}") }
                       }
                   }
                   partialJob = job
@@ -561,7 +568,7 @@ jobs:
 
               override fun onDestroy() {
                   run = false
-                  translationVersion++
+                  translationVersion.incrementAndGet()
                   partialJob?.let { ui.removeCallbacks(it) }
                   partialJob = null
                   val r = rec
@@ -569,19 +576,14 @@ jobs:
                   val worker = captureThread
                   val projection = mp
                   mp = null
-                  if (worker != null) {
-                      thread(name = "capture-cleanup") {
-                          try {
-                              if (worker !== Thread.currentThread()) worker.join()
-                          } catch (_: InterruptedException) {
-                              Thread.currentThread().interrupt()
-                          } finally {
-                              try { projection?.stop() } catch (_: Exception) {}
-                          }
-                      }
-                  } else {
-                      thread(name = "projection-cleanup") {
+                  thread(name = "capture-cleanup") {
+                      try {
+                          if (worker != null && worker !== Thread.currentThread()) worker.join()
+                      } catch (_: InterruptedException) {
+                          Thread.currentThread().interrupt()
+                      } finally {
                           try { projection?.stop() } catch (_: Exception) {}
+                          startGuard.set(false)
                       }
                   }
                   try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
@@ -672,7 +674,12 @@ jobs:
                           enableEndpoint = true
                       )
                   )
-                  stream = recognizer.createStream()
+                  try {
+                      stream = recognizer.createStream()
+                  } catch (e: Exception) {
+                      recognizer.release()
+                      throw e
+                  }
               }
 
               private fun installModel() {
