@@ -37,12 +37,16 @@ val LANGS = linkedMapOf(
 )
 
 class CaptureService : Service() {
-    private var run = false
+    @Volatile private var run = false
     private var rec: AudioRecord? = null
     private var mp: MediaProjection? = null
     private var tv: TextView? = null
     private var last = ""
-    private var ready = false
+    @Volatile private var ready = false
+    private var translator: Translator? = null
+    private var pendingTranslation = ""
+    private var translating = false
+    private var translationTask: Runnable? = null
     private val ui = Handler(Looper.getMainLooper())
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -65,12 +69,12 @@ class CaptureService : Service() {
         mp = proj
         overlay()
 
-        val tr = Translation.getClient(
+        translator = Translation.getClient(
             TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(TranslateLanguage.SPANISH).build()
         )
         say("Preparando traductor…")
-        tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener { ready = true }
+        translator!!.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener { ready = true; drainTranslation() }
             .addOnFailureListener { say("Error traductor: ${it.message}") }
 
         run = true
@@ -89,7 +93,8 @@ class CaptureService : Service() {
                 rec = r
                 r.startRecording()
                 say("Escuchando…")
-                val buf = ByteArray(4096)
+                // Bloques de 64 ms a 16 kHz: reduce el retraso de lectura frente a 128 ms.
+                val buf = ByteArray(2048)
                 while (run) {
                     val n = r.read(buf, 0, buf.size)
                     if (n <= 0) continue
@@ -98,7 +103,9 @@ class CaptureService : Service() {
                         .optString(if (fin) "text" else "partial")
                     if (t.isNotBlank() && t != last) {
                         last = t
-                        ui.post { if (ready) tr.translate(t).addOnSuccessListener { tv?.text = it } }
+                        // Debounce de parciales: evita enviar una traducción por cada palabra.
+                        // Los resultados finales se procesan antes; solo queda una traducción pendiente.
+                        ui.post { queueTranslation(t, fin) }
                     }
                 }
             } catch (e: Exception) {
@@ -106,6 +113,36 @@ class CaptureService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun queueTranslation(text: String, isFinal: Boolean) {
+        pendingTranslation = text
+        translationTask?.let { ui.removeCallbacks(it) }
+        translationTask = Runnable { drainTranslation() }
+        ui.postDelayed(translationTask!!, if (isFinal) 80L else 320L)
+    }
+
+    // ML Kit recibe una sola solicitud a la vez; las parciales nuevas reemplazan
+    // la pendiente anterior para que la cola no acumule segundos de retraso.
+    private fun drainTranslation() {
+        if (!ready || translating || pendingTranslation.isBlank()) return
+        val text = pendingTranslation
+        pendingTranslation = ""
+        translating = true
+        translator?.translate(text)
+            ?.addOnSuccessListener { translated ->
+                tv?.text = translated
+            }
+            ?.addOnFailureListener { error ->
+                say("Error de traducción: ${error.localizedMessage}")
+            }
+            ?.addOnCompleteListener {
+                translating = false
+                if (pendingTranslation.isNotBlank()) {
+                    translationTask = Runnable { drainTranslation() }
+                    ui.postDelayed(translationTask!!, 80L)
+                }
+            } ?: run { translating = false }
     }
 
     private fun loadModel(lc: String, name: String): Model {
@@ -152,6 +189,9 @@ class CaptureService : Service() {
     override fun onDestroy() {
         run = false
         rec?.release(); mp?.stop()
+        translationTask?.let { ui.removeCallbacks(it) }
+        translator?.close()
+        translator = null
         tv?.let { getSystemService(WindowManager::class.java).removeView(it) }
         super.onDestroy()
     }
