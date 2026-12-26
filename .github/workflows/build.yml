@@ -298,8 +298,12 @@ jobs:
                               }
                               val t = result.first
                               val fin = result.second
-                              if (t.isNotBlank() && t != last) {
+                              if (t.isNotBlank() && (t != last || fin)) {
                                   last = t
+                                  if (fin) {
+                                      partialJob?.let { ui.removeCallbacks(it) }
+                                      partialJob = null
+                                  }
                                   if (!fin) {
                                       // Nunca mostrar el reconocimiento original como si fuera la traducción.
                                       // Traducir también los parciales, con una pequeña espera para evitar
