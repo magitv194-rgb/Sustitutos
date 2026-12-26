@@ -105,7 +105,7 @@ jobs:
                   val languages = LANGS.keys.toList()
                   source = Spinner(this).apply {
                       adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, languages)
-                      setSelection(languages.indexOf("Inglés").coerceAtLeast(0))
+                      setSelection(languages.indexOf("Español").coerceAtLeast(0))
                   }
                   target = Spinner(this).apply {
                       adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, languages)
@@ -132,11 +132,8 @@ jobs:
               }
 
               private fun start() {
-                  if (source.selectedItem == target.selectedItem) {
-                      Toast.makeText(this, "Elige dos idiomas distintos.", Toast.LENGTH_LONG).show()
-                      return
-                  }
-                  if (!online.isChecked && !offline.isChecked) {
+                  val sameLanguage = source.selectedItem == target.selectedItem
+                  if (!sameLanguage && !online.isChecked && !offline.isChecked) {
                       Toast.makeText(this, "Activa Internet, modo sin Internet o ambos.", Toast.LENGTH_LONG).show()
                       return
                   }
@@ -206,15 +203,8 @@ jobs:
 
           val LANGS = linkedMapOf(
               "Español" to Triple("es", "vosk-model-small-es-0.42", TranslateLanguage.SPANISH),
-              "Inglés" to Triple("en", "vosk-model-small-en-us-0.15", TranslateLanguage.ENGLISH),
-              "Portugués" to Triple("pt", "vosk-model-small-pt-0.3", TranslateLanguage.PORTUGUESE),
-              "Francés" to Triple("fr", "vosk-model-small-fr-0.22", TranslateLanguage.FRENCH),
-              "Alemán" to Triple("de", "vosk-model-small-de-0.15", TranslateLanguage.GERMAN),
-              "Italiano" to Triple("it", "vosk-model-small-it-0.22", TranslateLanguage.ITALIAN),
-              "Ruso" to Triple("ru", "vosk-model-small-ru-0.22", TranslateLanguage.RUSSIAN),
               "Japonés" to Triple("ja", "vosk-model-small-ja-0.22", TranslateLanguage.JAPANESE),
-              "Coreano" to Triple("ko", "vosk-model-small-ko-0.22", TranslateLanguage.KOREAN),
-              "Chino" to Triple("zh", "vosk-model-small-cn-0.22", TranslateLanguage.CHINESE),
+              "Inglés" to Triple("en", "vosk-model-small-en-us-0.15", TranslateLanguage.ENGLISH),
           )
 
           class CaptureService : Service() {
@@ -225,7 +215,8 @@ jobs:
               @Volatile private var rec: AudioRecord? = null
               private var mp: MediaProjection? = null
               private var tv: TextView? = null
-              private var statusTv: TextView? = null
+              @Volatile private var currentStatus = "Iniciando…"
+              @Volatile private var currentSubtitle = ""
               @Volatile private var last = ""
               @Volatile private var ready = false
               private var partialJob: Runnable? = null
@@ -264,13 +255,14 @@ jobs:
                       stopSelf()
                       return START_NOT_STICKY
                   }
-                  val sourceName = i.getStringExtra("source") ?: "Inglés"
+                  val sourceName = i.getStringExtra("source") ?: "Español"
                   val targetName = i.getStringExtra("target") ?: "Español"
-                  val (lc, modelName, src) = LANGS[sourceName] ?: LANGS.values.first()
+                  val (lc, modelName, src) = LANGS[sourceName] ?: LANGS["Español"]!!
                   val targetLang = LANGS[targetName]?.third ?: TranslateLanguage.SPANISH
                   val targetCode = LANGS[targetName]?.first ?: "es"
-                  val online = i.getBooleanExtra("online", false)
-                  val offline = i.getBooleanExtra("offline", true)
+                  val sameLanguage = sourceName == targetName
+                  val online = i.getBooleanExtra("online", false) && !sameLanguage
+                  val offline = i.getBooleanExtra("offline", true) && !sameLanguage
                   mp = proj
                   try {
                       proj.registerCallback(object : MediaProjection.Callback() {
@@ -307,7 +299,7 @@ jobs:
                           memoryManager.getMemoryInfo(memoryInfo)
                           val conservativeMemoryMode = memoryManager.isLowRamDevice || memoryInfo.lowMemory ||
                               memoryInfo.availMem < 512L * 1024L * 1024L
-                          val streaming = if (lc in setOf("en", "es", "de", "zh") && !conservativeMemoryMode) try {
+                          val streaming = if (lc in setOf("en", "es") && !conservativeMemoryMode) try {
                               StreamingAsr(this@CaptureService, lc)
                           } catch (e: Exception) {
                               updateStatus("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
@@ -350,11 +342,12 @@ jobs:
                               "Android no inició la captura de audio"
                           }
                           updateStatus("Escuchando…")
-                          val buf = ByteArray(4096)
+                          val buf = ByteArray(2048)
                           while (run) {
                               val n = r.read(buf, 0, buf.size)
                               if (n < 0) throw IllegalStateException("La captura de audio se interrumpió (código $n)")
                               if (n == 0) continue
+                              val asrStartedAt = System.nanoTime()
                               val result = if (streaming != null) {
                                   streaming.accept(buf, n)
                               } else {
@@ -363,16 +356,20 @@ jobs:
                                       .optString(if (finalSegment) "text" else "partial")
                                   Pair(value, finalSegment)
                               }
+                              val asrProcessingMs = (System.nanoTime() - asrStartedAt) / 1_000_000L
                               val t = result.first
                               val fin = result.second
                               if (t.isNotBlank() && (t != last || fin)) {
+                                  updateStatus("Escuchando · procesamiento ${asrProcessingMs} ms")
                                   last = t
                                   val version = translationVersion.incrementAndGet()
                                   if (fin) {
                                       partialJob?.let { ui.removeCallbacks(it) }
                                       partialJob = null
                                   }
-                                  if (!fin) {
+                                  if (sameLanguage) {
+                                      ui.post { if (run && version == translationVersion.get()) say(t) }
+                                  } else if (!fin) {
                                       // Nunca mostrar el reconocimiento original como si fuera la traducción.
                                       // Traducir también los parciales, con una pequeña espera para evitar
                                       // enviar una petición por cada fragmento de audio.
@@ -538,18 +535,10 @@ jobs:
               }
 
               private fun overlay() {
-                  val status = TextView(this).apply {
-                      setTextColor(Color.LTGRAY); textSize = 12f; gravity = Gravity.CENTER
-                      setBackgroundColor(0x88000000.toInt()); setPadding(16, 6, 16, 6)
-                  }
                   val subtitle = TextView(this).apply {
-                      setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
-                      setBackgroundColor(0xAA000000.toInt()); setPadding(24, 16, 24, 16)
-                  }
-                  val root = android.widget.LinearLayout(this).apply {
-                      orientation = android.widget.LinearLayout.VERTICAL
-                      addView(status, android.widget.LinearLayout.LayoutParams(-1, -2))
-                      addView(subtitle, android.widget.LinearLayout.LayoutParams(-1, -2))
+                      setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
+                      setBackgroundColor(0xAA000000.toInt()); setPadding(24, 14, 24, 14)
+                      text = currentStatus
                   }
                   val lp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -558,13 +547,24 @@ jobs:
                       PixelFormat.TRANSLUCENT
                   )
                   lp.gravity = Gravity.BOTTOM; lp.y = 250
-                  getSystemService(WindowManager::class.java).addView(root, lp)
+                  getSystemService(WindowManager::class.java).addView(subtitle, lp)
                   tv = subtitle
-                  statusTv = status
+                  renderOverlay()
               }
 
-              fun updateStatus(s: String) { ui.post { statusTv?.text = s } }
-              private fun say(s: String) { ui.post { tv?.text = s } }
+              private fun renderOverlay() {
+                  val status = currentStatus
+                  val subtitle = currentSubtitle
+                  tv?.text = if (subtitle.isBlank()) status else "$status\\n$subtitle"
+              }
+              fun updateStatus(s: String) {
+                  currentStatus = s
+                  ui.post { renderOverlay() }
+              }
+              private fun say(s: String) {
+                  currentSubtitle = s
+                  ui.post { renderOverlay() }
+              }
 
               override fun onDestroy() {
                   run = false
@@ -592,7 +592,7 @@ jobs:
                       try { getSystemService(WindowManager::class.java).removeViewImmediate(parent) } catch (_: Exception) {}
                   }
                   tv = null
-                  statusTv = null
+                  currentSubtitle = ""
                   ready = false
                   super.onDestroy()
               }
