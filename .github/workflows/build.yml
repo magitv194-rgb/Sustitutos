@@ -229,8 +229,8 @@ jobs:
               private var statusView: TextView? = null
               private var overlayRoot: LinearLayout? = null
               private var overlayParams: WindowManager.LayoutParams? = null
-              private val subtitleLines = ArrayList<String>()
-              private var subtitleLineIsLive = false
+              private data class SubtitleLine(var text: String, val translated: Boolean, var live: Boolean)
+              private val subtitleLines = ArrayList<SubtitleLine>()
               @Volatile private var currentStatus = "Iniciando…"
               @Volatile private var last = ""
               @Volatile private var ready = false
@@ -388,6 +388,7 @@ jobs:
                               val asrProcessingMs = (System.nanoTime() - asrStartedAt) / 1_000_000L
                               val t = result.first
                               val fin = result.second
+                              if (fin && t.isBlank()) last = ""
                               if (t.isNotBlank() && (t != last || fin)) {
                                   updateStatus(
                                       if (sameLanguage) "Prueba de velocidad · reconocimiento ${asrProcessingMs} ms"
@@ -410,18 +411,18 @@ jobs:
                                       thread {
                                           try {
                                               val translated = translateOnline(t, lc, targetCode)
-                                              ui.post { if (run && version == translationVersion.get()) say(translated, true) }
+                                              ui.post { if (run && version == translationVersion.get()) say(translated, true, true) }
                                           } catch (e: Exception) {
                                               if (offline && ready && tr != null) {
                                                   ui.post {
                                                       if (run && version == translationVersion.get()) {
                                                           tr.translate(t)
-                                                              .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true) }
+                                                              .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true, true) }
                                                               .addOnFailureListener { if (run && version == translationVersion.get()) say("Falló la traducción: ${it.message}", true) }
                                                       }
                                                   }
                                               } else if (run && version == translationVersion.get()) {
-                                                  say("Error de traducción por Internet: ${e.message}")
+                                                  say("Error de traducción por Internet: ${e.message}", false, true)
                                               }
                                           }
                                       }
@@ -429,11 +430,12 @@ jobs:
                                       ui.post {
                                           if (run && version == translationVersion.get()) {
                                               tr.translate(t)
-                                                  .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true) }
+                                                  .addOnSuccessListener { if (run && version == translationVersion.get()) say(it, true, true) }
                                                   .addOnFailureListener { if (run && version == translationVersion.get()) say("Error sin Internet: ${it.message}", true) }
                                           }
                                       }
                                   }
+                                  if (fin) last = ""
                               }
                           }
                       } catch (e: Exception) {
@@ -543,14 +545,14 @@ jobs:
                           thread {
                               try {
                                   val translated = translateOnline(text, source, target)
-                                  ui.post { if (run && text == last && version == translationVersion.get()) say(translated) }
+                                  ui.post { if (run && text == last && version == translationVersion.get()) say(translated, false, true) }
                               } catch (_: Exception) {
                                   if (offline && ready && translator != null) {
                                       ui.post {
                                           if (run && text == last && version == translationVersion.get()) {
                                               translator.translate(text)
-                                                  .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it) }
-                                                  .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}") }
+                                                  .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it, false, true) }
+                                                  .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}", false, true) }
                                           }
                                       }
                                   }
@@ -558,12 +560,12 @@ jobs:
                           }
                       } else if (offline && ready && translator != null) {
                           translator.translate(text)
-                              .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it) }
-                              .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}") }
+                              .addOnSuccessListener { if (run && text == last && version == translationVersion.get()) say(it, false, true) }
+                              .addOnFailureListener { if (run && text == last && version == translationVersion.get()) say("Error en traducción sin Internet: ${it.message}", false, true) }
                       }
                   }
                   partialJob = job
-                  ui.postDelayed(job, 450)
+                  ui.postDelayed(job, if (source == "ja") 160L else 250L)
               }
 
               private fun overlay() {
@@ -647,15 +649,12 @@ jobs:
                   visible.forEachIndexed { index, line ->
                       if (index > 0) builder.append("\n")
                       val start = builder.length
-                      builder.append(line)
+                      builder.append(line.text)
                       val age = visible.lastIndex - index
-                      val color = (alphaByAge[age.coerceIn(0, 3)] shl 24) or 0x00FFFFFF
-                      builder.setSpan(
-                          ForegroundColorSpan(color),
-                          start,
-                          builder.length,
-                          Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                      )
+                      val alpha = alphaByAge[age.coerceIn(0, 3)]
+                      val base = if (line.translated) 0xFF55A7FF.toInt() else Color.WHITE
+                      val color = (alpha shl 24) or (base and 0x00FFFFFF)
+                      builder.setSpan(ForegroundColorSpan(color), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                   }
                   tv?.text = builder
               }
@@ -663,23 +662,15 @@ jobs:
                   currentStatus = s
                   ui.post { renderOverlay() }
               }
-              private fun say(s: String, completed: Boolean = false) {
+              private fun say(s: String, completed: Boolean = false, translated: Boolean = false) {
                   if (s.isBlank()) return
                   ui.post {
-                      if (completed) {
-                          if (subtitleLineIsLive && subtitleLines.isNotEmpty()) {
-                              subtitleLines[subtitleLines.lastIndex] = s
-                          } else {
-                              subtitleLines.add(s)
-                          }
-                          subtitleLineIsLive = false
+                      val activeLine = subtitleLines.lastOrNull { it.translated == translated && it.live }
+                      if (activeLine != null) {
+                          activeLine.text = s
+                          if (completed) activeLine.live = false
                       } else {
-                          if (subtitleLineIsLive && subtitleLines.isNotEmpty()) {
-                              subtitleLines[subtitleLines.lastIndex] = s
-                          } else {
-                              subtitleLines.add(s)
-                              subtitleLineIsLive = true
-                          }
+                          subtitleLines.add(SubtitleLine(s, translated, !completed))
                       }
                       while (subtitleLines.size > 4) subtitleLines.removeAt(0)
                       renderOverlay()
@@ -716,7 +707,6 @@ jobs:
                   overlayRoot = null
                   overlayParams = null
                   subtitleLines.clear()
-                  subtitleLineIsLive = false
                   ready = false
                   super.onDestroy()
               }
