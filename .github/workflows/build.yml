@@ -331,15 +331,21 @@ jobs:
                               memoryInfo.availMem < 512L * 1024L * 1024L
                           val streaming = if (lc in setOf("en", "es") && !conservativeMemoryMode) try {
                               StreamingAsr(this@CaptureService, lc)
+                          } catch (e: LinkageError) {
+                              updateStatus("Motor Sherpa no disponible; usando Vosk: " + e.message)
+                              null
                           } catch (e: Exception) {
-                              updateStatus("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
+                              updateStatus("No se pudo cargar el modelo streaming; usando Vosk: " + e.message)
                               null
                           } else null
                           localStreaming = streaming
                           val japanese = if (lc == "ja") try {
                               JapaneseOfflineAsr(this@CaptureService).also { localJapanese = it }
+                          } catch (e: LinkageError) {
+                              updateStatus("Motor Sherpa japonés no disponible; usando Vosk: " + e.message)
+                              null
                           } catch (e: Exception) {
-                              updateStatus("No se pudo cargar Sherpa japonés: " + e.message)
+                              updateStatus("No se pudo cargar Sherpa japonés; usando Vosk: " + e.message)
                               null
                           } else null
                           check(run) { "Inicio cancelado" }
@@ -450,6 +456,10 @@ jobs:
                                   if (fin) last = ""
                               }
                           }
+                      } catch (e: LinkageError) {
+                          run = false
+                          updateStatus("Error del motor de voz: ${e.message}")
+                          ui.post { stopSelf() }
                       } catch (e: Exception) {
                           run = false
                           updateStatus("Error de captura: ${e.message}")
