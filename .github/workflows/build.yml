@@ -294,6 +294,98 @@ jobs:
                           val streaming = if (lc in setOf("en", "es", "de", "zh") && !conservativeMemoryMode) try {
                               StreamingAsr(this@CaptureService, lc)
                           } catch (e: Exception) {
+                              updateStatus("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
+                              null
+                          } else null
+                          localStreaming = streaming
+                          if (conservativeMemoryMode) updateStatus("Modo de memoria reducida: usando reconocimiento ligero")
+                          val recog = if (streaming == null) {
+                              val model = loadModel(lc, modelName)
+                              localModel = model
+                              Recognizer(model, 16000f)
+                          } else null
+                          localRecognizer = recog
+                          val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
+                          val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                          val minBuffer = AudioRecord.getMinBufferSize(
+                              16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                          )
+                          check(minBuffer > 0) { "Android no admite captura de audio a 16 kHz" }
+                          val r = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
+                              .setAudioFormat(format)
+                              .setBufferSizeInBytes(maxOf(minBuffer * 2, 32000)).build()
+                          check(r.state == AudioRecord.STATE_INITIALIZED) {
+                              r.release()
+                              "No se pudo iniciar la captura de audio interno"
+                          }
+                          localRec = r
+                          r.startRecording()
+                          check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                              "Android no inició la captura de audio"
+                          }
+                          updateStatus("Escuchando…")
+                          val buf = ByteArray(4096)
+                          while (run) {
+                              val n = r.read(buf, 0, buf.size)
+                              if (n < 0) throw IllegalStateException("La captura de audio se interrumpió (código $n)")
+                              if (n == 0) continue
+                              val result = if (streaming != null) {
+                                  streaming.accept(buf, n)
+                              } else {
+                                  val finalSegment = recog!!.acceptWaveForm(buf, n)
+                                  val value = JSONObject(if (finalSegment) recog.result else recog.partialResult)
+                                      .optString(if (finalSegment) "text" else "partial")
+                                  Pair(value, finalSegment)
+                              }
+                              val t = result.first
+                              val fin = result.second
+                              if (t.isNotBlank() && (t != last || fin)) {
+                                  last = t
+                                  val version = ++translationVersion
+                                  if (fin) {
+                                      partialJob?.let { ui.removeCallbacks(it) }
+                                      partialJob = null
+                                  }
+                                  if (!fin) {
+                                      // Nunca mostrar el reconocimiento original como si fuera la traducción.
+                                      // Traducir también los parciales, con una pequeña espera para evitar
+                                      // enviar una petición por cada fragmento de audio.
+                                      schedulePartialTranslation(t, lc, targetCode, online, offline, tr)
+                                  } else if (online) {
+                                      thread {
+                                          try {
+                                              val translated = translateOnline(t, lc, targetCode)
+                                              ui.post { if (run && version == translationVersion) say(translated) }
+                                          } catch (e: Exception) {
+                                              if (offline && ready && tr != null) {
+                                                  ui.post {
+                                                      if (run && version == translationVersion) {
+                                                          tr.translate(t)
+                                                              .addOnSuccessListener { if (run && version == translationVersion) say(it) }
+                                                              .addOnFailureListener { if (run && version == translationVersion) say("Falló la traducción: ${it.message}") }
+                                                      }
+                                                  }
+                                              } else if (run && version == translationVersion) {
+                                                  say("Error de traducción por Internet: ${e.message}")
+                                              }
+                                          }
+                                      }
+                                  } else if (offline && ready && tr != null) {
+                                      ui.post {
+                                          if (run && version == translationVersion) {
+                                              tr.translate(t)
+                                                  .addOnSuccessListener { if (run && version == translationVersion) say(it) }
+                                                  .addOnFailureListener { if (run && version == translationVersion) say("Error sin Internet: ${it.message}") }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
                           updateStatus("Error: ${e.message}")
                       } finally {
                           run = false
@@ -442,8 +534,6 @@ jobs:
                   translationVersion++
                   partialJob?.let { ui.removeCallbacks(it) }
                   partialJob = null
-                  // Stop de proyección para desbloquear read(); los recursos nativos
-                  // son liberados exclusivamente por el hilo que los creó.
                   try { mp?.stop() } catch (_: Exception) {}
                   val worker = captureThread
                   if (worker != null && worker !== Thread.currentThread()) {
