@@ -116,7 +116,10 @@ jobs:
                   val go = Button(this).apply { text = "Iniciar subtítulos"; setOnClickListener { start() } }
                   val stop = Button(this).apply {
                       text = "Detener"
-                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
+                      setOnClickListener {
+                          startService(Intent(this@MainActivity, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+                          Toast.makeText(this@MainActivity, "Deteniendo captura…", Toast.LENGTH_SHORT).show()
+                      }
                   }
                   setContentView(LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(36, 36, 36, 36)
@@ -208,7 +211,10 @@ jobs:
           )
 
           class CaptureService : Service() {
-              private companion object { val startGuard = AtomicBoolean(false) }
+              companion object {
+                  val ACTION_STOP = "com.subtitulos.live.action.STOP"
+                  private val startGuard = AtomicBoolean(false)
+              }
               @Volatile private var run = false
               private val translationVersion = AtomicInteger(0)
               @Volatile private var captureThread: Thread? = null
@@ -228,6 +234,15 @@ jobs:
               @Suppress("DEPRECATION")
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
                   if (i == null) { stopSelf(); return START_NOT_STICKY }
+                  if (i.action == ACTION_STOP) {
+                      run = false
+                      translationVersion.incrementAndGet()
+                      partialJob?.let { ui.removeCallbacks(it) }
+                      partialJob = null
+                      try { rec?.stop() } catch (_: Exception) {}
+                      stopSelf(id)
+                      return START_NOT_STICKY
+                  }
                   if (!startGuard.compareAndSet(false, true)) {
                       ui.post {
                           android.widget.Toast.makeText(this, "Ya hay una sesión activa o cerrándose", android.widget.Toast.LENGTH_SHORT).show()
@@ -696,51 +711,93 @@ jobs:
                   service.updateStatus("Descargando modelo de voz " + spec.folder + "…")
                   folder.deleteRecursively()
                   folder.mkdirs()
-                  val archive = File(service.cacheDir, spec.archive)
-                  val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" + spec.archive
-                  val connection = URL(url).openConnection() as HttpURLConnection
-                  connection.connectTimeout = 20000
-                  connection.readTimeout = 120000
-                  connection.instanceFollowRedirects = true
-                  try {
-                      val code = connection.responseCode
-                      if (code !in 200..299) throw IllegalStateException("Descarga Sherpa fallida: HTTP $code")
-                      connection.inputStream.use { input ->
-                          archive.outputStream().buffered().use { output -> input.copyTo(output) }
-                      }
-                  } finally {
-                      connection.disconnect()
-                  }
-
-                  try {
-                      TarArchiveInputStream(
-                          BufferedInputStream(BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())))
-                      ).use { tar ->
-                          var entry = tar.nextTarEntry
-                          while (entry != null) {
-                              val relative = entry.name.substringAfter('/', "")
-                              if (relative.isNotBlank()) {
-                                  val destination = File(folder, relative)
-                                  if (!destination.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
-                                      throw SecurityException("Ruta inválida dentro del modelo")
+                  if (language == "es") {
+                      val repo = "csukuangfj/sherpa-onnx-streaming-zipformer-es-kroko-2025-08-06"
+                      try {
+                          for (fileName in required) {
+                              service.updateStatus("Descargando modelo español: " + fileName)
+                              val destination = File(folder, fileName)
+                              val temporary = File(folder, fileName + ".part")
+                              val connection = URL(
+                                  "https://huggingface.co/" + repo + "/resolve/main/" + fileName + "?download=true"
+                              ).openConnection() as HttpURLConnection
+                              connection.connectTimeout = 30000
+                              connection.readTimeout = 180000
+                              connection.instanceFollowRedirects = true
+                              try {
+                                  val code = connection.responseCode
+                                  if (code !in 200..299) throw IllegalStateException(
+                                      "Descarga del modelo español fallida: HTTP " + code
+                                  )
+                                  connection.inputStream.use { input ->
+                                      temporary.outputStream().buffered().use { output -> input.copyTo(output) }
                                   }
-                                  if (entry.isDirectory) destination.mkdirs()
-                                  else {
-                                      destination.parentFile?.mkdirs()
-                                      destination.outputStream().buffered().use { tar.copyTo(it) }
+                                  check(temporary.isFile && temporary.length() > 0) {
+                                      "Archivo vacío del modelo español: " + fileName
                                   }
+                                  if (destination.exists()) destination.delete()
+                                  check(temporary.renameTo(destination)) {
+                                      "No se pudo guardar " + fileName
+                                  }
+                              } finally {
+                                  connection.disconnect()
+                                  temporary.delete()
                               }
-                              entry = tar.nextTarEntry
                           }
+                          check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
+                              "El modelo español quedó incompleto"
+                          }
+                      } catch (e: Exception) {
+                          folder.deleteRecursively()
+                          throw e
                       }
-                      check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
-                          "El paquete del modelo está incompleto"
+                  } else {
+                      val archive = File(service.cacheDir, spec.archive)
+                      val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" + spec.archive
+                      val connection = URL(url).openConnection() as HttpURLConnection
+                      connection.connectTimeout = 20000
+                      connection.readTimeout = 120000
+                      connection.instanceFollowRedirects = true
+                      try {
+                          val code = connection.responseCode
+                          if (code !in 200..299) throw IllegalStateException("Descarga Sherpa fallida: HTTP " + code)
+                          connection.inputStream.use { input ->
+                              archive.outputStream().buffered().use { output -> input.copyTo(output) }
+                          }
+                      } finally {
+                          connection.disconnect()
                       }
-                  } catch (e: Exception) {
-                      folder.deleteRecursively()
-                      throw e
-                  } finally {
-                      archive.delete()
+
+                      try {
+                          TarArchiveInputStream(
+                              BufferedInputStream(BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())))
+                          ).use { tar ->
+                              var entry = tar.nextTarEntry
+                              while (entry != null) {
+                                  val relative = entry.name.substringAfter('/', "")
+                                  if (relative.isNotBlank()) {
+                                      val destination = File(folder, relative)
+                                      if (!destination.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
+                                          throw SecurityException("Ruta inválida dentro del modelo")
+                                      }
+                                      if (entry.isDirectory) destination.mkdirs()
+                                      else {
+                                          destination.parentFile?.mkdirs()
+                                          destination.outputStream().buffered().use { tar.copyTo(it) }
+                                      }
+                                  }
+                                  entry = tar.nextTarEntry
+                              }
+                          }
+                          check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
+                              "El paquete del modelo está incompleto"
+                          }
+                      } catch (e: Exception) {
+                          folder.deleteRecursively()
+                          throw e
+                      } finally {
+                          archive.delete()
+                      }
                   }
               }
 
