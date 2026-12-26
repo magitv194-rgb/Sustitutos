@@ -10,7 +10,7 @@ jobs:
           mkdir -p "."
           cat > "settings.gradle.kts" <<'__EOF__'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven { url = uri("https://jitpack.io") } } }
           rootProject.name = "SubtitulosLive"
           include(":app")
           __EOF__
@@ -51,6 +51,8 @@ jobs:
           dependencies {
               implementation("com.alphacephei:vosk-android:0.3.47")
               implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v1.13.5")
+              implementation("org.apache.commons:commons-compress:1.27.1")
               implementation("com.google.mlkit:translate:17.0.3")
           }
           __EOF__
@@ -256,7 +258,13 @@ jobs:
                   run = true
                   thread {
                       try {
-                          val recog = Recognizer(loadModel(lc, modelName), 16000f)
+                          val streaming = if (lc == "ja") null else try {
+                              StreamingAsr(this@CaptureService, lc)
+                          } catch (e: Exception) {
+                              say("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
+                              null
+                          }
+                          val recog = if (streaming == null) Recognizer(loadModel(lc, modelName), 16000f) else null
                           val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
                               .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                               .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -273,12 +281,21 @@ jobs:
                           while (run) {
                               val n = r.read(buf, 0, buf.size)
                               if (n <= 0) continue
-                              val fin = recog.acceptWaveForm(buf, n)
-                              val t = JSONObject(if (fin) recog.result else recog.partialResult)
-                                  .optString(if (fin) "text" else "partial")
-                              if (fin && t.isNotBlank() && t != last) {
+                              val result = if (streaming != null) {
+                                  streaming.accept(buf, n)
+                              } else {
+                                  val finalSegment = recog!!.acceptWaveForm(buf, n)
+                                  val value = JSONObject(if (finalSegment) recog.result else recog.partialResult)
+                                      .optString(if (finalSegment) "text" else "partial")
+                                  Pair(value, finalSegment)
+                              }
+                              val t = result.first
+                              val fin = result.second
+                              if (t.isNotBlank() && t != last) {
                                   last = t
-                                  if (online) {
+                                  if (!fin) {
+                                      say(t)
+                                  } else if (online) {
                                       thread {
                                           try {
                                               say(translateOnline(t, lc, targetCode))
@@ -362,6 +379,7 @@ jobs:
                   tv = t
               }
 
+              fun updateStatus(s: String) { say(s) }
               private fun say(s: String) { ui.post { tv?.text = s } }
 
               override fun onDestroy() {
@@ -369,6 +387,158 @@ jobs:
                   rec?.release(); mp?.stop()
                   tv?.let { getSystemService(WindowManager::class.java).removeView(it) }
                   super.onDestroy()
+              }
+          }
+          __EOF__
+          mkdir -p "app/src/main/java/com/subtitulos/live"
+          cat > "app/src/main/java/com/subtitulos/live/StreamingAsr.kt" <<'__EOF__'
+          package com.subtitulos.live
+
+          import com.k2fsa.sherpa.onnx.FeatureConfig
+          import com.k2fsa.sherpa.onnx.OnlineModelConfig
+          import com.k2fsa.sherpa.onnx.OnlineRecognizer
+          import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+          import com.k2fsa.sherpa.onnx.OnlineStream
+          import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+          import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+          import java.io.BufferedInputStream
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          private data class StreamingModelSpec(
+              val folder: String,
+              val archive: String,
+              val encoder: String,
+              val decoder: String,
+              val joiner: String
+          )
+
+          class StreamingAsr(private val service: CaptureService, language: String) {
+              private val specs = mapOf(
+                  "en" to StreamingModelSpec(
+                      "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
+                      "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2",
+                      "encoder.onnx", "decoder.onnx", "joiner.onnx"
+                  ),
+                  "es" to StreamingModelSpec(
+                      "sherpa-onnx-streaming-zipformer-es-kroko-2025-08-06",
+                      "sherpa-onnx-streaming-zipformer-es-kroko-2025-08-06.tar.bz2",
+                      "encoder.onnx", "decoder.onnx", "joiner.onnx"
+                  ),
+                  "de" to StreamingModelSpec(
+                      "sherpa-onnx-streaming-zipformer-de-kroko-2025-08-06",
+                      "sherpa-onnx-streaming-zipformer-de-kroko-2025-08-06.tar.bz2",
+                      "encoder.onnx", "decoder.onnx", "joiner.onnx"
+                  ),
+                  "zh" to StreamingModelSpec(
+                      "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30",
+                      "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2",
+                      "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"
+                  )
+              )
+
+              private val spec = specs[language] ?: error("No hay modelo streaming para " + language)
+              private val folder = File(service.filesDir, spec.folder)
+              private val recognizer: OnlineRecognizer
+              private val stream: OnlineStream
+
+              init {
+                  installModel()
+                  val model = OnlineModelConfig(
+                      transducer = OnlineTransducerModelConfig(
+                          encoder = File(folder, spec.encoder).absolutePath,
+                          decoder = File(folder, spec.decoder).absolutePath,
+                          joiner = File(folder, spec.joiner).absolutePath
+                      ),
+                      tokens = File(folder, "tokens.txt").absolutePath,
+                      numThreads = 2,
+                      provider = "cpu",
+                      modelType = "zipformer2"
+                  )
+                  recognizer = OnlineRecognizer(
+                      config = OnlineRecognizerConfig(
+                          featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                          modelConfig = model,
+                          enableEndpoint = true
+                      )
+                  )
+                  stream = recognizer.createStream()
+              }
+
+              private fun installModel() {
+                  val required = listOf(spec.encoder, spec.decoder, spec.joiner, "tokens.txt")
+                  if (required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) return
+
+                  service.updateStatus("Descargando modelo de voz " + spec.folder + "…")
+                  folder.deleteRecursively()
+                  folder.mkdirs()
+                  val archive = File(service.cacheDir, spec.archive)
+                  val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" + spec.archive
+                  val connection = URL(url).openConnection() as HttpURLConnection
+                  connection.connectTimeout = 20000
+                  connection.readTimeout = 120000
+                  connection.instanceFollowRedirects = true
+                  try {
+                      connection.inputStream.use { input ->
+                          archive.outputStream().buffered().use { output -> input.copyTo(output) }
+                      }
+                  } finally {
+                      connection.disconnect()
+                  }
+
+                  try {
+                      TarArchiveInputStream(
+                          BufferedInputStream(BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())))
+                      ).use { tar ->
+                          var entry = tar.nextTarEntry
+                          while (entry != null) {
+                              val relative = entry.name.substringAfter('/', "")
+                              if (relative.isNotBlank()) {
+                                  val destination = File(folder, relative)
+                                  if (!destination.canonicalPath.startsWith(folder.canonicalPath + File.separator)) {
+                                      throw SecurityException("Ruta inválida dentro del modelo")
+                                  }
+                                  if (entry.isDirectory) destination.mkdirs()
+                                  else {
+                                      destination.parentFile?.mkdirs()
+                                      destination.outputStream().buffered().use { tar.copyTo(it) }
+                                  }
+                              }
+                              entry = tar.nextTarEntry
+                          }
+                      }
+                      check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
+                          "El paquete del modelo está incompleto"
+                      }
+                  } catch (e: Exception) {
+                      folder.deleteRecursively()
+                      throw e
+                  } finally {
+                      archive.delete()
+                  }
+              }
+
+              fun accept(bytes: ByteArray, length: Int): Pair<String, Boolean> {
+                  val count = length / 2
+                  if (count <= 0) return Pair("", false)
+                  val shorts = ShortArray(count)
+                  ByteBuffer.wrap(bytes, 0, count * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
+                  val samples = FloatArray(count) { shorts[it] / 32768.0f }
+                  stream.acceptWaveform(samples, 16000)
+                  while (recognizer.isReady(stream)) recognizer.decode(stream)
+                  val text = recognizer.getResult(stream).text
+                  val endpoint = recognizer.isEndpoint(stream)
+                  if (endpoint) recognizer.reset(stream)
+                  return Pair(text, endpoint)
+              }
+
+              fun close() {
+                  stream.release()
+                  recognizer.release()
               }
           }
           __EOF__
