@@ -1093,10 +1093,7 @@ jobs:
         run: |
           echo '# Subtítulos Live — APK lista' >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo '## [⬇️ DESCARGAR APK — Subtítulos Live](\'$APK_URL\')' >> "$GITHUB_STEP_SUMMARY"
-          echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo '[Ver archivo APK en Releases](\'$APK_URL\')' >> "$GITHUB_STEP_SUMMARY"
-          echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo '[Descargar artefacto de esta compilación](\'$ARTIFACT_URL\')' >> "$GITHUB_STEP_SUMMARY"
-          echo '' >> "$GITHUB_STEP_SUMMARY"
+          printf '## [⬇️ DESCARGAR APK — Subtítulos Live](%s)\n\n' "$APK_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf '[Ver APK en Releases](%s)\n\n' "$APK_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf '[Descargar artefacto de esta compilación](%s)\n\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
           echo 'En el celular, toca “DESCARGAR APK — Subtítulos Live”.' >> "$GITHUB_STEP_SUMMARY"
