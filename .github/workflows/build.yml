@@ -555,7 +555,6 @@ jobs:
                   startGuard.set(false)
                   super.onDestroy()
               }
-              }
           }
           __EOF__
           mkdir -p "app/src/main/java/com/subtitulos/live"
