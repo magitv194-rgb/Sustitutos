@@ -344,6 +344,25 @@ jobs:
               private var translator: Translator? = null
               private val ui = Handler(Looper.getMainLooper())
 
+              fun showDownloadNotification(title: String, progress: Int? = null, complete: Boolean = false) {
+                  try {
+                      val manager = getSystemService(NotificationManager::class.java)
+                      if (android.os.Build.VERSION.SDK_INT >= 26) {
+                          manager.createNotificationChannel(NotificationChannel("language_downloads", "Descargas de idiomas", NotificationManager.IMPORTANCE_LOW))
+                      }
+                      val builder = if (android.os.Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "language_downloads")
+                          else @Suppress("DEPRECATION") Notification.Builder(this)
+                      builder.setSmallIcon(android.R.drawable.stat_sys_download)
+                          .setContentTitle(if (complete) "Idioma instalado" else title)
+                          .setContentText(if (complete) "Ya está listo para usar." else "Descargando archivos del idioma…")
+                          .setOngoing(!complete).setAutoCancel(complete)
+                      if (progress == null) builder.setProgress(0, 0, !complete)
+                      else builder.setProgress(100, progress.coerceIn(0, 100), false)
+                      manager.notify(2, builder.build())
+                      if (complete) ui.postDelayed({ manager.cancel(2) }, 5000L)
+                  } catch (e: Exception) { ErrorLog.record(this, "No se pudo mostrar notificación de descarga", e) }
+              }
+
               override fun onBind(i: Intent?): IBinder? = null
 
               @Suppress("DEPRECATION")
@@ -411,10 +430,20 @@ jobs:
                   ) else null
                   translator = tr
                   if (tr != null) {
-                      updateStatus("Preparando traductor sin Internet…")
+                      updateStatus("Instalando idioma para traducción…")
+                      showDownloadNotification("Instalando idioma de traducción")
                       tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                          .addOnSuccessListener { ready = true; updateStatus("Escuchando…") }
-                          .addOnFailureListener { ready = false; updateStatus("No se pudo preparar el modo sin Internet: ${it.message}") }
+                          .addOnSuccessListener {
+                              ready = true
+                              showDownloadNotification("Idioma de traducción", complete = true)
+                              updateStatus("Escuchando…")
+                          }
+                          .addOnFailureListener {
+                              ErrorLog.record(this@CaptureService, "Error al instalar idioma de traducción", it)
+                              ready = false
+                              showDownloadNotification("Error al instalar idioma", complete = true)
+                              updateStatus("No se pudo preparar el modo sin Internet: ${it.message}")
+                          }
                   } else {
                       ready = false
                       updateStatus(
@@ -615,7 +644,8 @@ jobs:
               private fun loadModel(lc: String, name: String): Model {
                   val dir = File(filesDir, "model-$lc")
                   if (!dir.exists()) {
-                      updateStatus("Descargando modelo de voz (una sola vez)…")
+                      updateStatus("Descargando idioma ${LANGS.entries.firstOrNull { it.value.first == lc }?.key ?: lc}…")
+                      showDownloadNotification("Descargando idioma ${LANGS.entries.firstOrNull { it.value.first == lc }?.key ?: lc}")
                       val tempDir = File(filesDir, "model-$lc.tmp")
                       val zip = File(cacheDir, "model-$lc.zip")
                       tempDir.deleteRecursively(); zip.delete()
@@ -626,7 +656,28 @@ jobs:
                           try {
                               val code = connection.responseCode
                               if (code !in 200..299) throw IllegalStateException("Descarga Vosk fallida: HTTP $code")
-                              connection.inputStream.use { input -> zip.outputStream().buffered().use { output -> input.copyTo(output) } }
+                              val total = connection.contentLengthLong
+                              connection.inputStream.use { input ->
+                                  zip.outputStream().buffered().use { output ->
+                                      val buffer = ByteArray(32768)
+                                      var copied = 0L
+                                      var lastProgress = -1
+                                      while (true) {
+                                          val n = input.read(buffer)
+                                          if (n < 0) break
+                                          if (n == 0) continue
+                                          output.write(buffer, 0, n)
+                                          copied += n
+                                          if (total > 0) {
+                                              val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                                              if (percent != lastProgress) {
+                                                  lastProgress = percent
+                                                  showDownloadNotification("Descargando idioma ${LANGS.entries.firstOrNull { it.value.first == lc }?.key ?: lc}", percent)
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
                           } finally { connection.disconnect() }
                           tempDir.mkdirs()
                           ZipInputStream(zip.inputStream()).use { z ->
@@ -641,10 +692,13 @@ jobs:
                                   e = z.nextEntry
                               }
                           }
-                          check(tempDir.listFiles()?.isNotEmpty() == true) { "El modelo Vosk descargado está vacío" }
+                          check(tempDir.listFiles()?.isNotEmpty() == true) { "El idioma descargado está vacío" }
                           if (dir.exists()) dir.deleteRecursively()
-                          check(tempDir.renameTo(dir)) { "No se pudo instalar el modelo Vosk" }
+                          check(tempDir.renameTo(dir)) { "No se pudo instalar el idioma" }
+                          showDownloadNotification("Idioma ${LANGS.entries.firstOrNull { it.value.first == lc }?.key ?: lc}", complete = true)
                       } catch (e: Exception) {
+                          ErrorLog.record(this, "Error al descargar o instalar idioma ${lc}", e)
+                          showDownloadNotification("Error al instalar idioma", complete = true)
                           tempDir.deleteRecursively()
                           throw e
                       } finally { zip.delete() }
@@ -910,7 +964,8 @@ jobs:
                       "tokens.txt"
                   )
                   if (required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) return
-                  service.updateStatus("Descargando modelo japonés Sherpa…")
+                  service.updateStatus("Descargando idioma Japonés…")
+                  service.showDownloadNotification("Descargando idioma Japonés")
                   folder.deleteRecursively()
                   folder.mkdirs()
                   val archive = File(service.cacheDir, "sherpa-ja-reazonspeech.tar.bz2")
@@ -923,8 +978,27 @@ jobs:
                   try {
                       val code = connection.responseCode
                       if (code !in 200..299) throw IllegalStateException("Descarga del modelo japonés fallida: HTTP " + code)
+                      val total = connection.contentLengthLong
                       connection.inputStream.use { input ->
-                          archive.outputStream().buffered().use { output -> input.copyTo(output) }
+                          archive.outputStream().buffered().use { output ->
+                              val buffer = ByteArray(32768)
+                              var copied = 0L
+                              var lastProgress = -1
+                              while (true) {
+                                  val n = input.read(buffer)
+                                  if (n < 0) break
+                                  if (n == 0) continue
+                                  output.write(buffer, 0, n)
+                                  copied += n
+                                  if (total > 0) {
+                                      val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                                      if (percent != lastProgress) {
+                                          lastProgress = percent
+                                          service.showDownloadNotification("Descargando idioma Japonés", percent)
+                                      }
+                                  }
+                              }
+                          }
                       }
                   } finally {
                       connection.disconnect()
@@ -951,9 +1025,12 @@ jobs:
                           }
                       }
                       check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
-                          "El paquete del modelo japonés está incompleto"
+                          "El paquete del idioma japonés está incompleto"
                       }
+                      service.showDownloadNotification("Idioma Japonés", complete = true)
                   } catch (e: Exception) {
+                      ErrorLog.record(service, "Error al descargar o instalar idioma Japonés", e)
+                      service.showDownloadNotification("Error al instalar idioma Japonés", complete = true)
                       folder.deleteRecursively()
                       throw e
                   } finally {
