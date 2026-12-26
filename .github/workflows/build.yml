@@ -378,7 +378,7 @@ jobs:
                               "Android no inició la captura de audio"
                           }
                           updateStatus("Escuchando…")
-                          val buf = ByteArray(2048)
+                          val buf = ByteArray(4096)
                           while (run) {
                               val n = r.read(buf, 0, buf.size)
                               if (n < 0) throw IllegalStateException("La captura de audio se interrumpió (código $n)")
