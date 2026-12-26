@@ -1088,9 +1088,15 @@ jobs:
       - name: Mostrar descarga directa
         if: success()
         env:
-          APK_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+          APK_URL: https://github.com/${{ github.repository }}/releases/download/apk-${{ github.run_number }}/SubtitulosLive.apk
+          ARTIFACT_URL: ${{ steps.upload_apk.outputs.artifact-url }}
         run: |
-          echo '## APK lista para descargar' >> "$GITHUB_STEP_SUMMARY"
-          echo '[⬇️ DESCARGAR SUBTÍTULOS LIVE (APK)]('$APK_URL')' >> "$GITHUB_STEP_SUMMARY"
+          echo '# Subtítulos Live — APK lista' >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Si estás desde el celular, toca el enlace anterior para descargar el archivo.' >> "$GITHUB_STEP_SUMMARY"
+          echo '## [⬇️ DESCARGAR APK — Subtítulos Live](\'$APK_URL\')' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '[Ver archivo APK en Releases](\'$APK_URL\')' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '[Descargar artefacto de esta compilación](\'$ARTIFACT_URL\')' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo 'En el celular, toca “DESCARGAR APK — Subtítulos Live”.' >> "$GITHUB_STEP_SUMMARY"
