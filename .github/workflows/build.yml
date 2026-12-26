@@ -198,7 +198,9 @@ jobs:
           import org.vosk.Recognizer
           import java.io.File
           import java.net.URL
+          import java.net.HttpURLConnection
           import java.util.zip.ZipInputStream
+          import java.util.concurrent.atomic.AtomicBoolean
           import kotlin.concurrent.thread
 
           val LANGS = linkedMapOf(
@@ -215,23 +217,28 @@ jobs:
           )
 
           class CaptureService : Service() {
+              private val startGuard = AtomicBoolean(false)
               @Volatile private var run = false
               @Volatile private var translationVersion = 0
-              private var rec: AudioRecord? = null
+              @Volatile private var captureThread: Thread? = null
               private var mp: MediaProjection? = null
               private var tv: TextView? = null
-              private var last = ""
-              private var ready = false
+              private var statusTv: TextView? = null
+              @Volatile private var last = ""
+              @Volatile private var ready = false
               private var partialJob: Runnable? = null
-              private var streamingAsr: StreamingAsr? = null
-              private var voskRecognizer: Recognizer? = null
+              private var translator: Translator? = null
               private val ui = Handler(Looper.getMainLooper())
 
               override fun onBind(i: Intent?): IBinder? = null
 
               @Suppress("DEPRECATION")
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i == null) return START_NOT_STICKY
+                  if (i == null) { stopSelf(); return START_NOT_STICKY }
+                  if (!startGuard.compareAndSet(false, true)) return START_NOT_STICKY
+                  val projectionData = i.getParcelableExtra<Intent>("data") ?: run {
+                      startGuard.set(false); stopSelf(); return START_NOT_STICKY
+                  }
                   getSystemService(NotificationManager::class.java)
                       .createNotificationChannel(NotificationChannel("sub", "Subtítulos", NotificationManager.IMPORTANCE_LOW))
                   startForeground(
@@ -248,7 +255,7 @@ jobs:
                   val online = i.getBooleanExtra("online", false)
                   val offline = i.getBooleanExtra("offline", true)
                   val proj = getSystemService(MediaProjectionManager::class.java)
-                      .getMediaProjection(i.getIntExtra("rc", 0), i.getParcelableExtra<Intent>("data")!!)
+                      .getMediaProjection(i.getIntExtra("rc", 0), projectionData)
                   proj.registerCallback(object : MediaProjection.Callback() {
                       override fun onStop() {
                           run = false
@@ -261,116 +268,44 @@ jobs:
                   val tr = if (offline) Translation.getClient(
                       TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(targetLang).build()
                   ) else null
+                  translator = tr
                   if (tr != null) {
-                      say("Preparando traductor sin Internet…")
+                      updateStatus("Preparando traductor sin Internet…")
                       tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                          .addOnSuccessListener { ready = true; say("Escuchando…") }
-                          .addOnFailureListener { say("No se pudo preparar el modo sin Internet: ${it.message}") }
+                          .addOnSuccessListener { ready = true; updateStatus("Escuchando…") }
+                          .addOnFailureListener { ready = false; updateStatus("No se pudo preparar el modo sin Internet: ${it.message}") }
                   } else {
                       ready = false
-                      say(if (online) "Preparando traducción por Internet…" else "Modo de traducción no disponible")
+                      updateStatus(if (online) "Preparando traducción por Internet…" else "Modo de traducción no disponible")
                   }
 
                   run = true
-                  thread {
+                  captureThread = thread {
+                      var localRec: AudioRecord? = null
+                      var localStreaming: StreamingAsr? = null
+                      var localRecognizer: Recognizer? = null
+                      var localModel: Model? = null
                       try {
                           val memoryManager = getSystemService(ActivityManager::class.java)
                           val memoryInfo = ActivityManager.MemoryInfo()
                           memoryManager.getMemoryInfo(memoryInfo)
                           val conservativeMemoryMode = memoryManager.isLowRamDevice || memoryInfo.lowMemory ||
                               memoryInfo.availMem < 512L * 1024L * 1024L
-                          val streaming = if (lc == "ja" || conservativeMemoryMode) null else try {
+                          val streaming = if (lc in setOf("en", "es", "de", "zh") && !conservativeMemoryMode) try {
                               StreamingAsr(this@CaptureService, lc)
                           } catch (e: Exception) {
-                              say("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
-                              null
-                          }
-                          streamingAsr = streaming
-                          if (conservativeMemoryMode) say("Modo de memoria reducida: usando reconocimiento ligero")
-                          val recog = if (streaming == null) Recognizer(loadModel(lc, modelName), 16000f) else null
-                          voskRecognizer = recog
-                          val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
-                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
-                          val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                              .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
-                          val minBuffer = AudioRecord.getMinBufferSize(
-                              16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-                          )
-                          check(minBuffer > 0) { "Android no admite captura de audio a 16 kHz" }
-                          val r = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
-                              .setAudioFormat(format)
-                              .setBufferSizeInBytes(maxOf(minBuffer * 2, 32000)).build()
-                          check(r.state == AudioRecord.STATE_INITIALIZED) {
-                              r.release()
-                              "No se pudo iniciar la captura de audio interno"
-                          }
-                          rec = r
-                          r.startRecording()
-                          check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                              "Android no inició la captura de audio"
-                          }
-                          say("Escuchando…")
-                          val buf = ByteArray(4096)
-                          while (run) {
-                              val n = r.read(buf, 0, buf.size)
-                              if (n < 0) throw IllegalStateException("La captura de audio se interrumpió (código $n)")
-                              if (n == 0) continue
-                              val result = if (streaming != null) {
-                                  streaming.accept(buf, n)
-                              } else {
-                                  val finalSegment = recog!!.acceptWaveForm(buf, n)
-                                  val value = JSONObject(if (finalSegment) recog.result else recog.partialResult)
-                                      .optString(if (finalSegment) "text" else "partial")
-                                  Pair(value, finalSegment)
-                              }
-                              val t = result.first
-                              val fin = result.second
-                              if (t.isNotBlank() && (t != last || fin)) {
-                                  last = t
-                                  val version = ++translationVersion
-                                  if (fin) {
-                                      partialJob?.let { ui.removeCallbacks(it) }
-                                      partialJob = null
-                                  }
-                                  if (!fin) {
-                                      // Nunca mostrar el reconocimiento original como si fuera la traducción.
-                                      // Traducir también los parciales, con una pequeña espera para evitar
-                                      // enviar una petición por cada fragmento de audio.
-                                      schedulePartialTranslation(t, lc, targetCode, online, offline, tr)
-                                  } else if (online) {
-                                      thread {
-                                          try {
-                                              val translated = translateOnline(t, lc, targetCode)
-                                              ui.post { if (run && version == translationVersion) say(translated) }
-                                          } catch (e: Exception) {
-                                              if (offline && ready && tr != null) {
-                                                  ui.post {
-                                                      if (run && version == translationVersion) {
-                                                          tr.translate(t)
-                                                              .addOnSuccessListener { if (run && version == translationVersion) say(it) }
-                                                              .addOnFailureListener { if (run && version == translationVersion) say("Falló la traducción: ${it.message}") }
-                                                      }
-                                                  }
-                                              } else if (run && version == translationVersion) {
-                                                  say("Error de traducción por Internet: ${e.message}")
-                                              }
-                                          }
-                                      }
-                                  } else if (offline && ready && tr != null) {
-                                      ui.post {
-                                          if (run && version == translationVersion) {
-                                              tr.translate(t)
-                                                  .addOnSuccessListener { if (run && version == translationVersion) say(it) }
-                                                  .addOnFailureListener { if (run && version == translationVersion) say("Error sin Internet: ${it.message}") }
-                                          }
-                                      }
-                                  }
-                              }
-                          }
-                      } catch (e: Exception) {
-                          say("Error: ${e.message}")
+                          updateStatus("Error: ${e.message}")
+                      } finally {
+                          run = false
+                          try { localRec?.stop() } catch (_: Exception) {}
+                          try { localRec?.release() } catch (_: Exception) {}
+                          try { localStreaming?.close() } catch (_: Exception) {}
+                          try { localRecognizer?.close() } catch (_: Exception) {}
+                          try { localModel?.close() } catch (_: Exception) {}
+                          try { tr?.close() } catch (_: Exception) {}
+                          if (translator === tr) translator = null
+                          ready = false
+                          startGuard.set(false)
                       }
                   }
                   return START_NOT_STICKY
@@ -379,22 +314,39 @@ jobs:
               private fun loadModel(lc: String, name: String): Model {
                   val dir = File(filesDir, "model-$lc")
                   if (!dir.exists()) {
-                      say("Descargando modelo de voz (una sola vez)…")
-                      val zip = File(cacheDir, "m.zip")
-                      URL("https://alphacephei.com/vosk/models/$name.zip").openStream().use { i -> zip.outputStream().use { i.copyTo(it) } }
-                      ZipInputStream(zip.inputStream()).use { z ->
-                          var e = z.nextEntry
-                          while (e != null) {
-                              val rel = e.name.substringAfter('/')
-                              if (rel.isNotEmpty()) {
-                                  val f = File(dir, rel)
-                                  if (!f.canonicalPath.startsWith(dir.canonicalPath)) throw SecurityException("zip inválido")
-                                  if (e.isDirectory) f.mkdirs() else { f.parentFile!!.mkdirs(); f.outputStream().use { z.copyTo(it) } }
+                      updateStatus("Descargando modelo de voz (una sola vez)…")
+                      val tempDir = File(filesDir, "model-$lc.tmp")
+                      val zip = File(cacheDir, "model-$lc.zip")
+                      tempDir.deleteRecursively(); zip.delete()
+                      try {
+                          val connection = URL("https://alphacephei.com/vosk/models/$name.zip").openConnection() as HttpURLConnection
+                          connection.connectTimeout = 20000
+                          connection.readTimeout = 120000
+                          try {
+                              val code = connection.responseCode
+                              if (code !in 200..299) throw IllegalStateException("Descarga Vosk fallida: HTTP $code")
+                              connection.inputStream.use { input -> zip.outputStream().buffered().use { output -> input.copyTo(output) } }
+                          } finally { connection.disconnect() }
+                          tempDir.mkdirs()
+                          ZipInputStream(zip.inputStream()).use { z ->
+                              var e = z.nextEntry
+                              while (e != null) {
+                                  val rel = e.name.substringAfter("/", "")
+                                  if (rel.isNotEmpty()) {
+                                      val f = File(tempDir, rel)
+                                      if (!f.canonicalPath.startsWith(tempDir.canonicalPath + File.separator)) throw SecurityException("zip inválido")
+                                      if (e.isDirectory) f.mkdirs() else { f.parentFile!!.mkdirs(); f.outputStream().use { z.copyTo(it) } }
+                                  }
+                                  e = z.nextEntry
                               }
-                              e = z.nextEntry
                           }
-                      }
-                      zip.delete()
+                          check(tempDir.listFiles()?.isNotEmpty() == true) { "El modelo Vosk descargado está vacío" }
+                          if (dir.exists()) dir.deleteRecursively()
+                          check(tempDir.renameTo(dir)) { "No se pudo instalar el modelo Vosk" }
+                      } catch (e: Exception) {
+                          tempDir.deleteRecursively()
+                          throw e
+                      } finally { zip.delete() }
                   }
                   return Model(dir.path)
               }
@@ -457,9 +409,18 @@ jobs:
               }
 
               private fun overlay() {
-                  val t = TextView(this).apply {
+                  val status = TextView(this).apply {
+                      setTextColor(Color.LTGRAY); textSize = 12f; gravity = Gravity.CENTER
+                      setBackgroundColor(0x88000000.toInt()); setPadding(16, 6, 16, 6)
+                  }
+                  val subtitle = TextView(this).apply {
                       setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
                       setBackgroundColor(0xAA000000.toInt()); setPadding(24, 16, 24, 16)
+                  }
+                  val root = android.widget.LinearLayout(this).apply {
+                      orientation = android.widget.LinearLayout.VERTICAL
+                      addView(status, android.widget.LinearLayout.LayoutParams(-1, -2))
+                      addView(subtitle, android.widget.LinearLayout.LayoutParams(-1, -2))
                   }
                   val lp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -468,39 +429,42 @@ jobs:
                       PixelFormat.TRANSLUCENT
                   )
                   lp.gravity = Gravity.BOTTOM; lp.y = 250
-                  getSystemService(WindowManager::class.java).addView(t, lp)
-                  tv = t
+                  getSystemService(WindowManager::class.java).addView(root, lp)
+                  tv = subtitle
+                  statusTv = status
               }
 
-              fun updateStatus(s: String) { say(s) }
+              fun updateStatus(s: String) { ui.post { statusTv?.text = s } }
               private fun say(s: String) { ui.post { tv?.text = s } }
 
               override fun onDestroy() {
-                  // Invalidar primero todas las traducciones y parciales pendientes.
                   run = false
                   translationVersion++
                   partialJob?.let { ui.removeCallbacks(it) }
                   partialJob = null
-                  ui.removeCallbacksAndMessages(null)
-                  rec?.let {
-                      try { it.stop() } catch (_: Exception) {}
-                      try { it.release() } catch (_: Exception) {}
-                  }
-                  rec = null
-                  try { streamingAsr?.close() } catch (_: Exception) {}
-                  streamingAsr = null
-                  try { voskRecognizer?.close() } catch (_: Exception) {}
-                  voskRecognizer = null
+                  // Stop de proyección para desbloquear read(); los recursos nativos
+                  // son liberados exclusivamente por el hilo que los creó.
                   try { mp?.stop() } catch (_: Exception) {}
+                  val worker = captureThread
+                  if (worker != null && worker !== Thread.currentThread()) {
+                      try { worker.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                  }
+                  if (worker == null) {
+                      try { translator?.close() } catch (_: Exception) {}
+                      translator = null
+                  }
                   mp = null
                   try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                  tv?.let {
-                      it.text = ""
-                      try { getSystemService(WindowManager::class.java).removeViewImmediate(it) } catch (_: Exception) {}
+                  val parent = tv?.parent as? android.view.View
+                  if (parent != null) {
+                      try { getSystemService(WindowManager::class.java).removeViewImmediate(parent) } catch (_: Exception) {}
                   }
                   tv = null
+                  statusTv = null
                   ready = false
+                  startGuard.set(false)
                   super.onDestroy()
+              }
               }
           }
           __EOF__
@@ -597,6 +561,8 @@ jobs:
                   connection.readTimeout = 120000
                   connection.instanceFollowRedirects = true
                   try {
+                      val code = connection.responseCode
+                      if (code !in 200..299) throw IllegalStateException("Descarga Sherpa fallida: HTTP $code")
                       connection.inputStream.use { input ->
                           archive.outputStream().buffered().use { output -> input.copyTo(output) }
                       }
