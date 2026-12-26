@@ -549,19 +549,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
       - run: gradle assembleDebug
+      - name: Preparar APK con nombre correcto
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/SubtitulosLive.apk
       - name: Publicar APK descargable
         id: upload_apk
         uses: actions/upload-artifact@v4
         with:
           name: SubtitulosLive-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/SubtitulosLive.apk
       - name: Publicar APK en Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
           name: Subtítulos Live APK ${{ github.run_number }}
           make_latest: true
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: app/build/outputs/apk/debug/SubtitulosLive.apk
       - name: Mostrar descarga directa
         if: success()
         env:
