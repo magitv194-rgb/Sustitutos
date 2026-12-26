@@ -216,6 +216,9 @@ jobs:
               private var tv: TextView? = null
               private var last = ""
               private var ready = false
+              private var partialJob: Runnable? = null
+              private var streamingAsr: StreamingAsr? = null
+              private var voskRecognizer: Recognizer? = null
               private val ui = Handler(Looper.getMainLooper())
 
               override fun onBind(i: Intent?): IBinder? = null
@@ -266,7 +269,9 @@ jobs:
                               say("No se pudo cargar el modelo streaming; usando respaldo: " + e.message)
                               null
                           }
+                          streamingAsr = streaming
                           val recog = if (streaming == null) Recognizer(loadModel(lc, modelName), 16000f) else null
+                          voskRecognizer = recog
                           val cfg = AudioPlaybackCaptureConfiguration.Builder(proj)
                               .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                               .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -296,7 +301,10 @@ jobs:
                               if (t.isNotBlank() && t != last) {
                                   last = t
                                   if (!fin) {
-                                      say(t)
+                                      // Nunca mostrar el reconocimiento original como si fuera la traducción.
+                                      // Traducir también los parciales, con una pequeña espera para evitar
+                                      // enviar una petición por cada fragmento de audio.
+                                      schedulePartialTranslation(t, lc, targetCode, online, offline, tr)
                                   } else if (online) {
                                       thread {
                                           try {
@@ -365,6 +373,38 @@ jobs:
                   return translated
               }
 
+              private fun schedulePartialTranslation(
+                  text: String, source: String, target: String,
+                  online: Boolean, offline: Boolean, translator: Translator?
+              ) {
+                  partialJob?.let { ui.removeCallbacks(it) }
+                  val job = Runnable {
+                      if (!run || text != last) return@Runnable
+                      if (online) {
+                          thread {
+                              try {
+                                  val translated = translateOnline(text, source, target)
+                                  ui.post { if (run && text == last) say(translated) }
+                              } catch (_: Exception) {
+                                  if (offline && ready && translator != null) {
+                                      ui.post {
+                                          if (run && text == last) {
+                                              translator.translate(text)
+                                                  .addOnSuccessListener { if (run && text == last) say(it) }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      } else if (offline && ready && translator != null) {
+                          translator.translate(text)
+                              .addOnSuccessListener { if (run && text == last) say(it) }
+                      }
+                  }
+                  partialJob = job
+                  ui.postDelayed(job, 450)
+              }
+
               private fun overlay() {
                   val t = TextView(this).apply {
                       setTextColor(Color.WHITE); textSize = 20f; gravity = Gravity.CENTER
@@ -385,9 +425,28 @@ jobs:
               private fun say(s: String) { ui.post { tv?.text = s } }
 
               override fun onDestroy() {
+                  // Invalidar primero todas las traducciones y parciales pendientes.
                   run = false
-                  rec?.release(); mp?.stop()
-                  tv?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  partialJob?.let { ui.removeCallbacks(it) }
+                  partialJob = null
+                  ui.removeCallbacksAndMessages(null)
+                  rec?.let {
+                      try { it.stop() } catch (_: Exception) {}
+                      try { it.release() } catch (_: Exception) {}
+                  }
+                  rec = null
+                  try { streamingAsr?.close() } catch (_: Exception) {}
+                  streamingAsr = null
+                  try { voskRecognizer?.close() } catch (_: Exception) {}
+                  voskRecognizer = null
+                  try { mp?.stop() } catch (_: Exception) {}
+                  mp = null
+                  tv?.let {
+                      it.text = ""
+                      try { getSystemService(WindowManager::class.java).removeViewImmediate(it) } catch (_: Exception) {}
+                  }
+                  tv = null
+                  ready = false
                   super.onDestroy()
               }
           }
