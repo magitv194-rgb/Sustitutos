@@ -410,7 +410,7 @@ jobs:
                                       partialJob = null
                                   }
                                   if (sameLanguage) {
-                                      ui.post { if (run && version == translationVersion.get()) say(t, fin, false) }
+                                      ui.post { if (run && version == translationVersion.get()) say(t, fin, true) }
                                   } else {
                                       ui.post { if (run && version == translationVersion.get()) say(t, fin, false) }
                                       if (!fin) {
@@ -591,7 +591,6 @@ jobs:
                       setTextColor(Color.WHITE)
                       textSize = 20f
                       gravity = Gravity.CENTER
-                      maxLines = 4
                       setPadding(18, 8, 18, 8)
                   }
                   val root = LinearLayout(this).apply {
@@ -656,7 +655,7 @@ jobs:
 
               private fun renderOverlay() {
                   statusView?.text = currentStatus
-                  val visible = subtitleLines.takeLast(4)
+                  val visible = subtitleLines.takeLast(2)
                   val builder = SpannableStringBuilder()
                   val alphaByAge = intArrayOf(255, 220, 180, 145)
                   visible.forEachIndexed { index, line ->
@@ -685,7 +684,7 @@ jobs:
                       } else {
                           subtitleLines.add(SubtitleLine(s, translated, !completed))
                       }
-                      while (subtitleLines.size > 4) subtitleLines.removeAt(0)
+                      while (subtitleLines.size > 2) subtitleLines.removeAt(0)
                       renderOverlay()
                   }
               }
