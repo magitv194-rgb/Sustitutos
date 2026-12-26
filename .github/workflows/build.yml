@@ -91,26 +91,47 @@ jobs:
           import android.widget.*
 
           class MainActivity : Activity() {
-              private lateinit var sp: Spinner
+              private lateinit var source: Spinner
+              private lateinit var target: Spinner
+              private lateinit var online: Switch
+              private lateinit var offline: Switch
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  sp = Spinner(this).apply {
-                      adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, LANGS.keys.toList())
+                  val languages = LANGS.keys.toList()
+                  source = Spinner(this).apply {
+                      adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, languages)
+                      setSelection(languages.indexOf("Inglés").coerceAtLeast(0))
                   }
-                  val info = TextView(this).apply { text = "Idioma que habla la otra persona:"; gravity = Gravity.CENTER }
+                  target = Spinner(this).apply {
+                      adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, languages)
+                      setSelection(languages.indexOf("Español").coerceAtLeast(0))
+                  }
+                  online = Switch(this).apply { text = "Traducción con Internet"; isChecked = false }
+                  offline = Switch(this).apply { text = "Traducción sin Internet"; isChecked = true }
                   val go = Button(this).apply { text = "Iniciar subtítulos"; setOnClickListener { start() } }
                   val stop = Button(this).apply {
                       text = "Detener"
                       setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
                   }
                   setContentView(LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(48, 48, 48, 48)
-                      listOf(info, sp, go, stop).forEach { addView(it) }
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(36, 36, 36, 36)
+                      addView(TextView(this@MainActivity).apply { text = "Idioma que habla la persona:" })
+                      addView(source)
+                      addView(TextView(this@MainActivity).apply { text = "Traducir al idioma:" })
+                      addView(target)
+                      addView(online)
+                      addView(offline)
+                      addView(go)
+                      addView(stop)
                   })
               }
 
               private fun start() {
+                  if (!online.isChecked && !offline.isChecked) {
+                      Toast.makeText(this, "Activa Internet, modo sin Internet o ambos.", Toast.LENGTH_LONG).show()
+                      return
+                  }
                   if (!Settings.canDrawOverlays(this)) {
                       startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                       return
@@ -132,7 +153,11 @@ jobs:
                   if (rq == 1 && rc == RESULT_OK && d != null) {
                       startForegroundService(
                           Intent(this, CaptureService::class.java)
-                              .putExtra("rc", rc).putExtra("data", d).putExtra("lang", sp.selectedItem as String)
+                              .putExtra("rc", rc).putExtra("data", d)
+                              .putExtra("source", source.selectedItem as String)
+                              .putExtra("target", target.selectedItem as String)
+                              .putExtra("online", online.isChecked)
+                              .putExtra("offline", offline.isChecked)
                       )
                       moveTaskToBack(true)
                   }
@@ -168,6 +193,7 @@ jobs:
           import kotlin.concurrent.thread
 
           val LANGS = linkedMapOf(
+              "Español" to Triple("es", "vosk-model-small-es-0.42", TranslateLanguage.SPANISH),
               "Inglés" to Triple("en", "vosk-model-small-en-us-0.15", TranslateLanguage.ENGLISH),
               "Portugués" to Triple("pt", "vosk-model-small-pt-0.3", TranslateLanguage.PORTUGUESE),
               "Francés" to Triple("fr", "vosk-model-small-fr-0.22", TranslateLanguage.FRENCH),
@@ -201,20 +227,31 @@ jobs:
                           .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
                       ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                   )
-                  val (lc, modelName, src) = LANGS[i.getStringExtra("lang") ?: ""] ?: LANGS.values.first()
+                  val sourceName = i.getStringExtra("source") ?: "Inglés"
+                  val targetName = i.getStringExtra("target") ?: "Español"
+                  val (lc, modelName, src) = LANGS[sourceName] ?: LANGS.values.first()
+                  val targetLang = LANGS[targetName]?.third ?: TranslateLanguage.SPANISH
+                  val targetCode = LANGS[targetName]?.first ?: "es"
+                  val online = i.getBooleanExtra("online", false)
+                  val offline = i.getBooleanExtra("offline", true)
                   val proj = getSystemService(MediaProjectionManager::class.java)
                       .getMediaProjection(i.getIntExtra("rc", 0), i.getParcelableExtra<Intent>("data")!!)
                   proj.registerCallback(object : MediaProjection.Callback() {}, null)
                   mp = proj
                   overlay()
 
-                  val tr = Translation.getClient(
-                      TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(TranslateLanguage.SPANISH).build()
-                  )
-                  say("Preparando traductor…")
-                  tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                      .addOnSuccessListener { ready = true }
-                      .addOnFailureListener { say("Error traductor: ${it.message}") }
+                  val tr = if (offline) Translation.getClient(
+                      TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(targetLang).build()
+                  ) else null
+                  if (tr != null) {
+                      say("Preparando traductor sin Internet…")
+                      tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                          .addOnSuccessListener { ready = true; say("Escuchando…") }
+                          .addOnFailureListener { say("No se pudo preparar el modo sin Internet: ${it.message}") }
+                  } else {
+                      ready = false
+                      say(if (online) "Preparando traducción por Internet…" else "Modo de traducción no disponible")
+                  }
 
                   run = true
                   thread {
@@ -239,9 +276,25 @@ jobs:
                               val fin = recog.acceptWaveForm(buf, n)
                               val t = JSONObject(if (fin) recog.result else recog.partialResult)
                                   .optString(if (fin) "text" else "partial")
-                              if (t.isNotBlank() && t != last) {
+                              if (fin && t.isNotBlank() && t != last) {
                                   last = t
-                                  ui.post { if (ready) tr.translate(t).addOnSuccessListener { tv?.text = it } }
+                                  if (online) {
+                                      thread {
+                                          try {
+                                              say(translateOnline(t, lc, targetCode))
+                                          } catch (e: Exception) {
+                                              if (offline && ready && tr != null) {
+                                                  ui.post { tr.translate(t).addOnSuccessListener { tv?.text = it }
+                                                      .addOnFailureListener { say("Falló Internet y el modo sin Internet: ${it.message}") } }
+                                              } else {
+                                                  say("Error de traducción por Internet: ${e.message}")
+                                              }
+                                          }
+                                      }
+                                  } else if (offline && ready && tr != null) {
+                                      ui.post { tr.translate(t).addOnSuccessListener { tv?.text = it }
+                                          .addOnFailureListener { say("Error sin Internet: ${it.message}") } }
+                                  }
                               }
                           }
                       } catch (e: Exception) {
@@ -272,6 +325,25 @@ jobs:
                       zip.delete()
                   }
                   return Model(dir.path)
+              }
+
+              private fun translateOnline(text: String, source: String, target: String): String {
+                  val connection = URL("https://translate.argosopentech.com/translate").openConnection() as java.net.HttpURLConnection
+                  connection.requestMethod = "POST"
+                  connection.connectTimeout = 5000
+                  connection.readTimeout = 8000
+                  connection.doOutput = true
+                  connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                  val body = JSONObject().put("q", text).put("source", source).put("target", target).toString()
+                  connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                  val code = connection.responseCode
+                  val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                  val response = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                  connection.disconnect()
+                  if (code !in 200..299) throw IllegalStateException("Servidor HTTP $code: $response")
+                  val translated = JSONObject(response).optString("translatedText")
+                  if (translated.isBlank()) throw IllegalStateException("El servidor no devolvió texto traducido")
+                  return translated
               }
 
               private fun overlay() {
