@@ -430,19 +430,19 @@ jobs:
                   ) else null
                   translator = tr
                   if (tr != null) {
-                      updateStatus("Instalando idioma para traducción…")
-                      showDownloadNotification("Instalando idioma de traducción")
+                      if (lc != "ja") updateStatus("Instalando idioma para traducción…")
+                      if (lc != "ja") showDownloadNotification("Instalando idioma de traducción")
                       tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
                           .addOnSuccessListener {
                               ready = true
-                              showDownloadNotification("Idioma de traducción", complete = true)
-                              updateStatus("Escuchando…")
+                              if (lc != "ja") showDownloadNotification("Idioma de traducción", complete = true)
+                              if (lc != "ja") updateStatus("Escuchando…")
                           }
                           .addOnFailureListener {
                               ErrorLog.record(this@CaptureService, "Error al instalar idioma de traducción", it)
                               ready = false
-                              showDownloadNotification("Error al instalar idioma", complete = true)
-                              updateStatus("No se pudo preparar el modo sin Internet: ${it.message}")
+                              if (lc != "ja") showDownloadNotification("Error al instalar idioma", complete = true)
+                              if (lc != "ja") updateStatus("No se pudo preparar el modo sin Internet: ${it.message}")
                           }
                   } else {
                       ready = false
@@ -954,6 +954,7 @@ jobs:
                       .setOfflineModelConfig(model)
                       .build()
                   recognizer = OfflineRecognizer(config)
+                   service.showDownloadNotification("Idioma Japonés", complete = true)
               }
           
               private fun installModel() {
@@ -1027,7 +1028,7 @@ jobs:
                       check(required.all { File(folder, it).isFile && File(folder, it).length() > 0 }) {
                           "El paquete del idioma japonés está incompleto"
                       }
-                      service.showDownloadNotification("Idioma Japonés", complete = true)
+                      
                   } catch (e: Exception) {
                       ErrorLog.record(service, "Error al descargar o instalar idioma Japonés", e)
                       service.showDownloadNotification("Error al instalar idioma Japonés", complete = true)
