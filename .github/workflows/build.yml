@@ -210,7 +210,8 @@ jobs:
           )
 
           class CaptureService : Service() {
-              private var run = false
+              @Volatile private var run = false
+              @Volatile private var translationVersion = 0
               private var rec: AudioRecord? = null
               private var mp: MediaProjection? = null
               private var tv: TextView? = null
@@ -243,7 +244,12 @@ jobs:
                   val offline = i.getBooleanExtra("offline", true)
                   val proj = getSystemService(MediaProjectionManager::class.java)
                       .getMediaProjection(i.getIntExtra("rc", 0), i.getParcelableExtra<Intent>("data")!!)
-                  proj.registerCallback(object : MediaProjection.Callback() {}, null)
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          run = false
+                          stopSelf()
+                      }
+                  }, ui)
                   mp = proj
                   overlay()
 
@@ -276,13 +282,24 @@ jobs:
                               .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                               .addMatchingUsage(AudioAttributes.USAGE_GAME)
                               .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
+                          val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                          val minBuffer = AudioRecord.getMinBufferSize(
+                              16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                          )
+                          check(minBuffer > 0) { "Android no admite captura de audio a 16 kHz" }
                           val r = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
-                              .setAudioFormat(
-                                  AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                      .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
-                              ).setBufferSizeInBytes(32000).build()
+                              .setAudioFormat(format)
+                              .setBufferSizeInBytes(maxOf(minBuffer * 2, 32000)).build()
+                          check(r.state == AudioRecord.STATE_INITIALIZED) {
+                              r.release()
+                              "No se pudo iniciar la captura de audio interno"
+                          }
                           rec = r
                           r.startRecording()
+                          check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                              "Android no inició la captura de audio"
+                          }
                           say("Escuchando…")
                           val buf = ByteArray(4096)
                           while (run) {
@@ -300,6 +317,7 @@ jobs:
                               val fin = result.second
                               if (t.isNotBlank() && (t != last || fin)) {
                                   last = t
+                                  val version = ++translationVersion
                                   if (fin) {
                                       partialJob?.let { ui.removeCallbacks(it) }
                                       partialJob = null
@@ -312,19 +330,30 @@ jobs:
                                   } else if (online) {
                                       thread {
                                           try {
-                                              say(translateOnline(t, lc, targetCode))
+                                              val translated = translateOnline(t, lc, targetCode)
+                                              ui.post { if (run && version == translationVersion) say(translated) }
                                           } catch (e: Exception) {
                                               if (offline && ready && tr != null) {
-                                                  ui.post { tr.translate(t).addOnSuccessListener { tv?.text = it }
-                                                      .addOnFailureListener { say("Falló Internet y el modo sin Internet: ${it.message}") } }
-                                              } else {
+                                                  ui.post {
+                                                      if (run && version == translationVersion) {
+                                                          tr.translate(t)
+                                                              .addOnSuccessListener { if (run && version == translationVersion) say(it) }
+                                                              .addOnFailureListener { if (run && version == translationVersion) say("Falló la traducción: ${it.message}") }
+                                                      }
+                                                  }
+                                              } else if (run && version == translationVersion) {
                                                   say("Error de traducción por Internet: ${e.message}")
                                               }
                                           }
                                       }
                                   } else if (offline && ready && tr != null) {
-                                      ui.post { tr.translate(t).addOnSuccessListener { tv?.text = it }
-                                          .addOnFailureListener { say("Error sin Internet: ${it.message}") } }
+                                      ui.post {
+                                          if (run && version == translationVersion) {
+                                              tr.translate(t)
+                                                  .addOnSuccessListener { if (run && version == translationVersion) say(it) }
+                                                  .addOnFailureListener { if (run && version == translationVersion) say("Error sin Internet: ${it.message}") }
+                                          }
+                                      }
                                   }
                               }
                           }
@@ -382,19 +411,21 @@ jobs:
                   online: Boolean, offline: Boolean, translator: Translator?
               ) {
                   partialJob?.let { ui.removeCallbacks(it) }
+                  val version = translationVersion
                   val job = Runnable {
-                      if (!run || text != last) return@Runnable
+                      if (!run || text != last || version != translationVersion) return@Runnable
                       if (online) {
                           thread {
                               try {
                                   val translated = translateOnline(text, source, target)
-                                  ui.post { if (run && text == last) say(translated) }
+                                  ui.post { if (run && text == last && version == translationVersion) say(translated) }
                               } catch (_: Exception) {
                                   if (offline && ready && translator != null) {
                                       ui.post {
-                                          if (run && text == last) {
+                                          if (run && text == last && version == translationVersion) {
                                               translator.translate(text)
-                                                  .addOnSuccessListener { if (run && text == last) say(it) }
+                                                  .addOnSuccessListener { if (run && text == last && version == translationVersion) say(it) }
+                                                  .addOnFailureListener { if (run && text == last && version == translationVersion) say("Error en traducción sin Internet: ${it.message}") }
                                           }
                                       }
                                   }
@@ -402,7 +433,8 @@ jobs:
                           }
                       } else if (offline && ready && translator != null) {
                           translator.translate(text)
-                              .addOnSuccessListener { if (run && text == last) say(it) }
+                              .addOnSuccessListener { if (run && text == last && version == translationVersion) say(it) }
+                              .addOnFailureListener { if (run && text == last && version == translationVersion) say("Error en traducción sin Internet: ${it.message}") }
                       }
                   }
                   partialJob = job
@@ -431,6 +463,7 @@ jobs:
               override fun onDestroy() {
                   // Invalidar primero todas las traducciones y parciales pendientes.
                   run = false
+                  translationVersion++
                   partialJob?.let { ui.removeCallbacks(it) }
                   partialJob = null
                   ui.removeCallbacksAndMessages(null)
@@ -445,6 +478,7 @@ jobs:
                   voskRecognizer = null
                   try { mp?.stop() } catch (_: Exception) {}
                   mp = null
+                  try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
                   tv?.let {
                       it.text = ""
                       try { getSystemService(WindowManager::class.java).removeViewImmediate(it) } catch (_: Exception) {}
