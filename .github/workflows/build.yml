@@ -555,7 +555,7 @@ jobs:
               private fun renderOverlay() {
                   val status = currentStatus
                   val subtitle = currentSubtitle
-                  tv?.text = if (subtitle.isBlank()) status else "$status\\n$subtitle"
+                  tv?.text = if (subtitle.isBlank()) status else "$status\n$subtitle"
               }
               fun updateStatus(s: String) {
                   currentStatus = s
