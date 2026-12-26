@@ -284,7 +284,11 @@ jobs:
                           .addOnFailureListener { ready = false; updateStatus("No se pudo preparar el modo sin Internet: ${it.message}") }
                   } else {
                       ready = false
-                      updateStatus(if (online) "Preparando traducción por Internet…" else "Modo de traducción no disponible")
+                      updateStatus(
+                          if (sameLanguage) "Prueba de velocidad: reconocimiento directo"
+                          else if (online) "Preparando traducción por Internet…"
+                          else "Modo de traducción no disponible"
+                      )
                   }
 
                   run = true
@@ -360,7 +364,10 @@ jobs:
                               val t = result.first
                               val fin = result.second
                               if (t.isNotBlank() && (t != last || fin)) {
-                                  updateStatus("Escuchando · procesamiento ${asrProcessingMs} ms")
+                                  updateStatus(
+                                      if (sameLanguage) "Prueba de velocidad · reconocimiento ${asrProcessingMs} ms"
+                                      else "Escuchando · procesamiento ${asrProcessingMs} ms"
+                                  )
                                   last = t
                                   val version = translationVersion.incrementAndGet()
                                   if (fin) {
