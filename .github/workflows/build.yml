@@ -221,6 +221,7 @@ jobs:
               @Volatile private var run = false
               @Volatile private var translationVersion = 0
               @Volatile private var captureThread: Thread? = null
+              @Volatile private var rec: AudioRecord? = null
               private var mp: MediaProjection? = null
               private var tv: TextView? = null
               private var statusTv: TextView? = null
@@ -235,18 +236,33 @@ jobs:
               @Suppress("DEPRECATION")
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
                   if (i == null) { stopSelf(); return START_NOT_STICKY }
-                  if (!startGuard.compareAndSet(false, true)) return START_NOT_STICKY
+                  if (!startGuard.compareAndSet(false, true)) {
+                      ui.post {
+                          android.widget.Toast.makeText(this, "Esperá, cerrando la sesión anterior", android.widget.Toast.LENGTH_SHORT).show()
+                          updateStatus("Esperá, cerrando la sesión anterior")
+                      }
+                      return START_NOT_STICKY
+                  }
                   val projectionData = i.getParcelableExtra<Intent>("data") ?: run {
                       startGuard.set(false); stopSelf(); return START_NOT_STICKY
                   }
-                  getSystemService(NotificationManager::class.java)
-                      .createNotificationChannel(NotificationChannel("sub", "Subtítulos", NotificationManager.IMPORTANCE_LOW))
-                  startForeground(
-                      1,
-                      Notification.Builder(this, "sub").setContentTitle("Subtítulos en vivo activos")
-                          .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
-                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                  )
+                  val proj: MediaProjection
+                  try {
+                      getSystemService(NotificationManager::class.java)
+                          .createNotificationChannel(NotificationChannel("sub", "Subtítulos", NotificationManager.IMPORTANCE_LOW))
+                      startForeground(
+                          1,
+                          Notification.Builder(this, "sub").setContentTitle("Subtítulos en vivo activos")
+                              .setSmallIcon(android.R.drawable.ic_btn_speak_now).build(),
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                      proj = getSystemService(MediaProjectionManager::class.java)
+                          .getMediaProjection(i.getIntExtra("rc", 0), projectionData)
+                  } catch (e: Exception) {
+                      startGuard.set(false)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
                   val sourceName = i.getStringExtra("source") ?: "Inglés"
                   val targetName = i.getStringExtra("target") ?: "Español"
                   val (lc, modelName, src) = LANGS[sourceName] ?: LANGS.values.first()
@@ -254,8 +270,6 @@ jobs:
                   val targetCode = LANGS[targetName]?.first ?: "es"
                   val online = i.getBooleanExtra("online", false)
                   val offline = i.getBooleanExtra("offline", true)
-                  val proj = getSystemService(MediaProjectionManager::class.java)
-                      .getMediaProjection(i.getIntExtra("rc", 0), projectionData)
                   proj.registerCallback(object : MediaProjection.Callback() {
                       override fun onStop() {
                           run = false
@@ -280,7 +294,7 @@ jobs:
                   }
 
                   run = true
-                  captureThread = thread {
+                  val worker = thread(start = false) {
                       var localRec: AudioRecord? = null
                       var localStreaming: StreamingAsr? = null
                       var localRecognizer: Recognizer? = null
@@ -323,6 +337,7 @@ jobs:
                               "No se pudo iniciar la captura de audio interno"
                           }
                           localRec = r
+                          rec = r
                           r.startRecording()
                           check(r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                               "Android no inició la captura de audio"
@@ -389,6 +404,7 @@ jobs:
                           updateStatus("Error: ${e.message}")
                       } finally {
                           run = false
+                          rec = null
                           try { localRec?.stop() } catch (_: Exception) {}
                           try { localRec?.release() } catch (_: Exception) {}
                           try { localStreaming?.close() } catch (_: Exception) {}
@@ -397,8 +413,22 @@ jobs:
                           try { tr?.close() } catch (_: Exception) {}
                           if (translator === tr) translator = null
                           ready = false
+                          captureThread = null
                           startGuard.set(false)
                       }
+                  }
+                  captureThread = worker
+                  try {
+                      worker.start()
+                  } catch (e: Exception) {
+                      captureThread = null
+                      try { tr?.close() } catch (_: Exception) {}
+                      translator = null
+                      try { proj.stop() } catch (_: Exception) {}
+                      mp = null
+                      startGuard.set(false)
+                      stopSelf()
+                      return START_NOT_STICKY
                   }
                   return START_NOT_STICKY
               }
@@ -534,16 +564,26 @@ jobs:
                   translationVersion++
                   partialJob?.let { ui.removeCallbacks(it) }
                   partialJob = null
-                  try { mp?.stop() } catch (_: Exception) {}
+                  val r = rec
+                  try { r?.stop() } catch (_: Exception) {}
                   val worker = captureThread
-                  if (worker != null && worker !== Thread.currentThread()) {
-                      try { worker.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-                  }
-                  if (worker == null) {
-                      try { translator?.close() } catch (_: Exception) {}
-                      translator = null
-                  }
+                  val projection = mp
                   mp = null
+                  if (worker != null) {
+                      thread(name = "capture-cleanup") {
+                          try {
+                              if (worker !== Thread.currentThread()) worker.join()
+                          } catch (_: InterruptedException) {
+                              Thread.currentThread().interrupt()
+                          } finally {
+                              try { projection?.stop() } catch (_: Exception) {}
+                          }
+                      }
+                  } else {
+                      thread(name = "projection-cleanup") {
+                          try { projection?.stop() } catch (_: Exception) {}
+                      }
+                  }
                   try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
                   val parent = tv?.parent as? android.view.View
                   if (parent != null) {
@@ -552,7 +592,6 @@ jobs:
                   tv = null
                   statusTv = null
                   ready = false
-                  startGuard.set(false)
                   super.onDestroy()
               }
           }
